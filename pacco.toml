@@ -1,0 +1,9 @@
+[package]
+name = "net-snmp"
+version = "1.0.0"
+description = "SNMP client for v1, v2c and v3 with authentication and privacy: get, getnext, getbulk, walk, set, traps; after Perl's Net::SNMP"
+license = "GPL-2.0"
+keywords = ["snmp", "network", "monitoring", "mib", "usm"]
+owners = ["mjflick"]
+
+[dependencies]

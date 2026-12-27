@@ -1,0 +1,412 @@
+/*
+ This file is part of net-snmp, a package for the Strada Language.
+ Copyright (c) 2026 Michael J. Flickinger
+
+ This program is free software: you can redistribute it and/or modify
+ it under the terms of the GNU General Public License as published by
+ the Free Software Foundation, version 2.
+
+ This program is distributed in the hope that it will be useful, but
+ WITHOUT ANY WARRANTY; without even the implied warranty of
+ MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the GNU
+ General Public License for more details.
+
+ You should have received a copy of the GNU General Public License
+ along with this program. If not, see <http://www.gnu.org/licenses/>.
+*/
+
+=head1 NAME
+
+Net::SNMP::Crypt - the hashes and ciphers of SNMPv3
+
+=head1 SYNOPSIS
+
+    use Net::SNMP::Crypt;
+    my str $engine = core::pack("H*", "000000000000000000000002");
+    my @l = core::unpack("H*", Net::SNMP::Crypt::localize("sha", "maplesyrup", $engine));
+    say($l[0]);       # 6695febc9288e36282235fc7151f128497b38f3f
+
+=head1 DESCRIPTION
+
+For Net::SNMP. MD5, SHA-1, SHA-224 to SHA-512, HMAC, DES in CBC mode and AES in CFB mode, written in C without any
+library, because DES is no longer in every OpenSSL. These are for SNMP messages; for anything else use the module Crypto.
+All arguments and results are bytes.
+
+=over 4
+
+=item digest(NAME, DATA), hmac(NAME, KEY, DATA)
+
+NAME: C<md5>, C<sha>, C<sha224>, C<sha256>, C<sha384>, C<sha512>.
+
+=item localize(NAME, PASSWORD, ENGINE)
+
+The key of a user for one device, from the password (RFC 3414). C<extend(NAME, KEY, LENGTH)> makes it longer for AES-192 and
+AES-256 (draft-blumenthal-aes-usm-04).
+
+=item des(KEY, IV, DATA, DECRYPT), aes(KEY, IV, DATA, DECRYPT)
+
+DES needs whole blocks of 8 bytes. The key length decides which AES it is.
+
+=back
+
+=head1 LIMITS
+
+Data of at most 1 MB. Not hardened against attackers on the same machine who measure time.
+
+=head1 SEE ALSO
+
+L<Net::SNMP>
+
+=cut
+
+package Net::SNMP::Crypt;
+
+__C__ {
+#include <stdint.h>
+#include <string.h>
+#include <stdlib.h>
+
+/* the first 64 bits of the fractions of the cube roots of the first 80 primes
+ * and the square roots of the first 16; SHA-256 uses the upper halves */
+static const uint64_t snmp_k[80] = {
+    0x428a2f98d728ae22ULL, 0x7137449123ef65cdULL, 0xb5c0fbcfec4d3b2fULL, 0xe9b5dba58189dbbcULL, 0x3956c25bf348b538ULL,
+    0x59f111f1b605d019ULL, 0x923f82a4af194f9bULL, 0xab1c5ed5da6d8118ULL, 0xd807aa98a3030242ULL, 0x12835b0145706fbeULL,
+    0x243185be4ee4b28cULL, 0x550c7dc3d5ffb4e2ULL, 0x72be5d74f27b896fULL, 0x80deb1fe3b1696b1ULL, 0x9bdc06a725c71235ULL,
+    0xc19bf174cf692694ULL, 0xe49b69c19ef14ad2ULL, 0xefbe4786384f25e3ULL, 0x0fc19dc68b8cd5b5ULL, 0x240ca1cc77ac9c65ULL,
+    0x2de92c6f592b0275ULL, 0x4a7484aa6ea6e483ULL, 0x5cb0a9dcbd41fbd4ULL, 0x76f988da831153b5ULL, 0x983e5152ee66dfabULL,
+    0xa831c66d2db43210ULL, 0xb00327c898fb213fULL, 0xbf597fc7beef0ee4ULL, 0xc6e00bf33da88fc2ULL, 0xd5a79147930aa725ULL,
+    0x06ca6351e003826fULL, 0x142929670a0e6e70ULL, 0x27b70a8546d22ffcULL, 0x2e1b21385c26c926ULL, 0x4d2c6dfc5ac42aedULL,
+    0x53380d139d95b3dfULL, 0x650a73548baf63deULL, 0x766a0abb3c77b2a8ULL, 0x81c2c92e47edaee6ULL, 0x92722c851482353bULL,
+    0xa2bfe8a14cf10364ULL, 0xa81a664bbc423001ULL, 0xc24b8b70d0f89791ULL, 0xc76c51a30654be30ULL, 0xd192e819d6ef5218ULL,
+    0xd69906245565a910ULL, 0xf40e35855771202aULL, 0x106aa07032bbd1b8ULL, 0x19a4c116b8d2d0c8ULL, 0x1e376c085141ab53ULL,
+    0x2748774cdf8eeb99ULL, 0x34b0bcb5e19b48a8ULL, 0x391c0cb3c5c95a63ULL, 0x4ed8aa4ae3418acbULL, 0x5b9cca4f7763e373ULL,
+    0x682e6ff3d6b2b8a3ULL, 0x748f82ee5defb2fcULL, 0x78a5636f43172f60ULL, 0x84c87814a1f0ab72ULL, 0x8cc702081a6439ecULL,
+    0x90befffa23631e28ULL, 0xa4506cebde82bde9ULL, 0xbef9a3f7b2c67915ULL, 0xc67178f2e372532bULL, 0xca273eceea26619cULL,
+    0xd186b8c721c0c207ULL, 0xeada7dd6cde0eb1eULL, 0xf57d4f7fee6ed178ULL, 0x06f067aa72176fbaULL, 0x0a637dc5a2c898a6ULL,
+    0x113f9804bef90daeULL, 0x1b710b35131c471bULL, 0x28db77f523047d84ULL, 0x32caab7b40c72493ULL, 0x3c9ebe0a15c9bebcULL,
+    0x431d67c49c100d4cULL, 0x4cc5d4becb3e42b6ULL, 0x597f299cfc657e2aULL, 0x5fcb6fab3ad6faecULL, 0x6c44198c4a475817ULL
+};
+static const uint64_t snmp_h[16] = {
+    0x6a09e667f3bcc908ULL, 0xbb67ae8584caa73bULL, 0x3c6ef372fe94f82bULL, 0xa54ff53a5f1d36f1ULL,
+    0x510e527fade682d1ULL, 0x9b05688c2b3e6c1fULL, 0x1f83d9abfb41bd6bULL, 0x5be0cd19137e2179ULL,
+    0xcbbb9d5dc1059ed8ULL, 0x629a292a367cd507ULL, 0x9159015a3070dd17ULL, 0x152fecd8f70e5939ULL,
+    0x67332667ffc00b31ULL, 0x8eb44a8768581511ULL, 0xdb0c2e0d64f98fa7ULL, 0x47b5481dbefa4fa4ULL
+};
+static const uint32_t snmp_t[64] = {
+    0xd76aa478U, 0xe8c7b756U, 0x242070dbU, 0xc1bdceeeU, 0xf57c0fafU, 0x4787c62aU, 0xa8304613U, 0xfd469501U,
+    0x698098d8U, 0x8b44f7afU, 0xffff5bb1U, 0x895cd7beU, 0x6b901122U, 0xfd987193U, 0xa679438eU, 0x49b40821U,
+    0xf61e2562U, 0xc040b340U, 0x265e5a51U, 0xe9b6c7aaU, 0xd62f105dU, 0x02441453U, 0xd8a1e681U, 0xe7d3fbc8U,
+    0x21e1cde6U, 0xc33707d6U, 0xf4d50d87U, 0x455a14edU, 0xa9e3e905U, 0xfcefa3f8U, 0x676f02d9U, 0x8d2a4c8aU,
+    0xfffa3942U, 0x8771f681U, 0x6d9d6122U, 0xfde5380cU, 0xa4beea44U, 0x4bdecfa9U, 0xf6bb4b60U, 0xbebfbc70U,
+    0x289b7ec6U, 0xeaa127faU, 0xd4ef3085U, 0x04881d05U, 0xd9d4d039U, 0xe6db99e5U, 0x1fa27cf8U, 0xc4ac5665U,
+    0xf4292244U, 0x432aff97U, 0xab9423a7U, 0xfc93a039U, 0x655b59c3U, 0x8f0ccc92U, 0xffeff47dU, 0x85845dd1U,
+    0x6fa87e4fU, 0xfe2ce6e0U, 0xa3014314U, 0x4e0811a1U, 0xf7537e82U, 0xbd3af235U, 0x2ad7d2bbU, 0xeb86d391U
+};
+
+typedef struct { int kind, words; uint64_t h[8]; uint8_t buf[128]; size_t n, block; uint64_t total; } snmp_hash;
+
+static uint32_t snmp_rl(uint32_t x, int n) { return x << n | x >> (32 - n); }
+static uint32_t snmp_rr(uint32_t x, int n) { return x >> n | x << (32 - n); }
+static uint64_t snmp_rr64(uint64_t x, int n) { return x >> n | x << (64 - n); }
+
+/* kind: 0 md5, 1 sha, 2 sha224, 3 sha256, 4 sha384, 5 sha512 */
+static size_t snmp_hash_size(int kind) { static const uint8_t s[6] = { 16, 20, 28, 32, 48, 64 }; return s[kind]; }
+
+static void snmp_hash_init(snmp_hash *c, int kind) {
+    static const uint32_t old[5] = { 0x67452301U, 0xefcdab89U, 0x98badcfeU, 0x10325476U, 0xc3d2e1f0U };
+    memset(c, 0, sizeof(*c));
+    c->kind = kind;
+    c->block = kind >= 4 ? 128 : 64;
+    for (int i = 0; i < 8; i++) {
+        if (kind <= 1) c->h[i] = i < 5 ? old[i] : 0;
+        else if (kind == 2) c->h[i] = snmp_h[8 + i] & 0xffffffffU;
+        else if (kind == 3) c->h[i] = snmp_h[i] >> 32;
+        else c->h[i] = kind == 4 ? snmp_h[8 + i] : snmp_h[i];
+    }
+}
+
+static void snmp_hash_block(snmp_hash *c, const uint8_t *p) {
+    if (c->kind == 0) {
+        static const uint8_t r[16] = { 7, 12, 17, 22, 5, 9, 14, 20, 4, 11, 16, 23, 6, 10, 15, 21 };
+        uint32_t w[16], a = c->h[0], b = c->h[1], d = c->h[3], e = c->h[2];
+        for (int i = 0; i < 16; i++) w[i] = (uint32_t)p[4 * i] | (uint32_t)p[4 * i + 1] << 8 | (uint32_t)p[4 * i + 2] << 16 | (uint32_t)p[4 * i + 3] << 24;
+        for (int i = 0; i < 64; i++) {
+            uint32_t f; int g;
+            if (i < 16) { f = (b & e) | (~b & d); g = i; }
+            else if (i < 32) { f = (d & b) | (~d & e); g = (5 * i + 1) & 15; }
+            else if (i < 48) { f = b ^ e ^ d; g = (3 * i + 5) & 15; }
+            else { f = e ^ (b | ~d); g = (7 * i) & 15; }
+            uint32_t t = d; d = e; e = b;
+            b = b + snmp_rl(a + f + snmp_t[i] + w[g], r[(i >> 4) * 4 + (i & 3)]);
+            a = t;
+        }
+        c->h[0] = (uint32_t)(c->h[0] + a); c->h[1] = (uint32_t)(c->h[1] + b); c->h[2] = (uint32_t)(c->h[2] + e); c->h[3] = (uint32_t)(c->h[3] + d);
+        return;
+    }
+    if (c->kind == 1) {
+        uint32_t w[80], v[5];
+        for (int i = 0; i < 16; i++) w[i] = (uint32_t)p[4 * i] << 24 | (uint32_t)p[4 * i + 1] << 16 | (uint32_t)p[4 * i + 2] << 8 | p[4 * i + 3];
+        for (int i = 16; i < 80; i++) w[i] = snmp_rl(w[i - 3] ^ w[i - 8] ^ w[i - 14] ^ w[i - 16], 1);
+        for (int i = 0; i < 5; i++) v[i] = (uint32_t)c->h[i];
+        for (int i = 0; i < 80; i++) {
+            uint32_t f = i < 20 ? ((v[1] & v[2]) | (~v[1] & v[3])) + 0x5a827999U : i < 40 ? (v[1] ^ v[2] ^ v[3]) + 0x6ed9eba1U
+                : i < 60 ? ((v[1] & v[2]) | (v[1] & v[3]) | (v[2] & v[3])) + 0x8f1bbcdcU : (v[1] ^ v[2] ^ v[3]) + 0xca62c1d6U;
+            uint32_t t = snmp_rl(v[0], 5) + f + v[4] + w[i];
+            v[4] = v[3]; v[3] = v[2]; v[2] = snmp_rl(v[1], 30); v[1] = v[0]; v[0] = t;
+        }
+        for (int i = 0; i < 5; i++) c->h[i] = (uint32_t)(c->h[i] + v[i]);
+        return;
+    }
+    if (c->kind < 4) {
+        uint32_t w[64], v[8];
+        for (int i = 0; i < 16; i++) w[i] = (uint32_t)p[4 * i] << 24 | (uint32_t)p[4 * i + 1] << 16 | (uint32_t)p[4 * i + 2] << 8 | p[4 * i + 3];
+        for (int i = 16; i < 64; i++)
+            w[i] = w[i - 16] + w[i - 7] + (snmp_rr(w[i - 15], 7) ^ snmp_rr(w[i - 15], 18) ^ w[i - 15] >> 3) + (snmp_rr(w[i - 2], 17) ^ snmp_rr(w[i - 2], 19) ^ w[i - 2] >> 10);
+        for (int i = 0; i < 8; i++) v[i] = (uint32_t)c->h[i];
+        for (int i = 0; i < 64; i++) {
+            uint32_t a = v[7] + (snmp_rr(v[4], 6) ^ snmp_rr(v[4], 11) ^ snmp_rr(v[4], 25)) + ((v[4] & v[5]) ^ (~v[4] & v[6])) + (uint32_t)(snmp_k[i] >> 32) + w[i];
+            uint32_t b = (snmp_rr(v[0], 2) ^ snmp_rr(v[0], 13) ^ snmp_rr(v[0], 22)) + ((v[0] & v[1]) ^ (v[0] & v[2]) ^ (v[1] & v[2]));
+            memmove(v + 1, v, 7 * sizeof(v[0]));
+            v[4] += a; v[0] = a + b;
+        }
+        for (int i = 0; i < 8; i++) c->h[i] = (uint32_t)(c->h[i] + v[i]);
+        return;
+    }
+    uint64_t w[80], v[8];
+    for (int i = 0; i < 16; i++) { w[i] = 0; for (int k = 0; k < 8; k++) w[i] = w[i] << 8 | p[8 * i + k]; }
+    for (int i = 16; i < 80; i++)
+        w[i] = w[i - 16] + w[i - 7] + (snmp_rr64(w[i - 15], 1) ^ snmp_rr64(w[i - 15], 8) ^ w[i - 15] >> 7) + (snmp_rr64(w[i - 2], 19) ^ snmp_rr64(w[i - 2], 61) ^ w[i - 2] >> 6);
+    for (int i = 0; i < 8; i++) v[i] = c->h[i];
+    for (int i = 0; i < 80; i++) {
+        uint64_t a = v[7] + (snmp_rr64(v[4], 14) ^ snmp_rr64(v[4], 18) ^ snmp_rr64(v[4], 41)) + ((v[4] & v[5]) ^ (~v[4] & v[6])) + snmp_k[i] + w[i];
+        uint64_t b = (snmp_rr64(v[0], 28) ^ snmp_rr64(v[0], 34) ^ snmp_rr64(v[0], 39)) + ((v[0] & v[1]) ^ (v[0] & v[2]) ^ (v[1] & v[2]));
+        memmove(v + 1, v, 7 * sizeof(v[0]));
+        v[4] += a; v[0] = a + b;
+    }
+    for (int i = 0; i < 8; i++) c->h[i] += v[i];
+}
+
+static void snmp_hash_add(snmp_hash *c, const uint8_t *p, size_t n) {
+    c->total += n;
+    while (n > 0) {
+        size_t k = c->block - c->n;
+        if (k > n) k = n;
+        memcpy(c->buf + c->n, p, k);
+        c->n += k; p += k; n -= k;
+        if (c->n == c->block) { snmp_hash_block(c, c->buf); c->n = 0; }
+    }
+}
+
+static void snmp_hash_end(snmp_hash *c, uint8_t *out) {
+    uint64_t bits = c->total * 8;
+    uint8_t one = 0x80, zero = 0, len[8];
+    size_t tail = c->block - (c->block == 128 ? 16 : 8);
+    snmp_hash_add(c, &one, 1);
+    while (c->n != tail) snmp_hash_add(c, &zero, 1);
+    if (c->block == 128) for (int i = 0; i < 8; i++) snmp_hash_add(c, &zero, 1);
+    for (int i = 0; i < 8; i++) len[i] = (uint8_t)(c->kind == 0 ? bits >> 8 * i : bits >> (56 - 8 * i));
+    snmp_hash_add(c, len, 8);
+    size_t size = snmp_hash_size(c->kind);
+    for (size_t i = 0; i < size; i++) {
+        if (c->kind == 0) out[i] = (uint8_t)(c->h[i / 4] >> 8 * (i % 4));
+        else if (c->kind < 4) out[i] = (uint8_t)(c->h[i / 4] >> (24 - 8 * (i % 4)));
+        else out[i] = (uint8_t)(c->h[i / 8] >> (56 - 8 * (i % 8)));
+    }
+}
+
+static void snmp_hmac(int kind, const uint8_t *key, size_t kn, const uint8_t *d, size_t dn, uint8_t *out) {
+    uint8_t pad[128], k[128];
+    snmp_hash c;
+    memset(k, 0, sizeof(k));
+    snmp_hash_init(&c, kind);
+    size_t block = c.block, size = snmp_hash_size(kind);
+    if (kn > block) { snmp_hash_add(&c, key, kn); snmp_hash_end(&c, k); } else memcpy(k, key, kn);
+    for (size_t i = 0; i < block; i++) pad[i] = k[i] ^ 0x36;
+    snmp_hash_init(&c, kind); snmp_hash_add(&c, pad, block); snmp_hash_add(&c, d, dn); snmp_hash_end(&c, out);
+    for (size_t i = 0; i < block; i++) pad[i] = k[i] ^ 0x5c;
+    snmp_hash_init(&c, kind); snmp_hash_add(&c, pad, block); snmp_hash_add(&c, out, size); snmp_hash_end(&c, out);
+}
+
+/* RFC 3414 A.2: hash of one megabyte of the password over and over */
+static void snmp_localize(int kind, const uint8_t *pw, size_t pn, const uint8_t *e, size_t en, uint8_t *out) {
+    uint8_t b[64];
+    snmp_hash c;
+    size_t at = 0, size = snmp_hash_size(kind);
+    snmp_hash_init(&c, kind);
+    for (int i = 0; i < 1048576 / 64; i++) {
+        for (int k = 0; k < 64; k++) { b[k] = pw[at]; if (++at == pn) at = 0; }
+        snmp_hash_add(&c, b, 64);
+    }
+    snmp_hash_end(&c, out);
+    snmp_hash_init(&c, kind);
+    snmp_hash_add(&c, out, size); snmp_hash_add(&c, e, en); snmp_hash_add(&c, out, size);
+    snmp_hash_end(&c, out);
+}
+
+/* ---- AES, encryption only: CFB needs nothing else ---- */
+static uint8_t snmp_mul2(uint8_t x) { return (uint8_t)(x << 1 ^ (x & 0x80 ? 0x1b : 0)); }
+
+static void snmp_aes_box(uint8_t *s) {
+    uint8_t p = 1, q = 1;
+    do {
+        p ^= snmp_mul2(p);
+        q ^= (uint8_t)(q << 1); q ^= (uint8_t)(q << 2); q ^= (uint8_t)(q << 4);
+        if (q & 0x80) q ^= 0x09;
+        s[p] = q ^ (uint8_t)(q << 1 | q >> 7) ^ (uint8_t)(q << 2 | q >> 6) ^ (uint8_t)(q << 3 | q >> 5) ^ (uint8_t)(q << 4 | q >> 4) ^ 0x63;
+    } while (p != 1);
+    s[0] = 0x63;
+}
+
+static void snmp_aes_cfb(const uint8_t *key, size_t kn, const uint8_t *iv, uint8_t *d, size_t n, int decrypt) {
+    uint8_t s[256], w[240], x[16], t[16];
+    int nk = (int)kn / 4, rounds = nk + 6;
+    uint8_t rc = 1;
+    snmp_aes_box(s);
+    memcpy(w, key, kn);
+    for (int i = nk; i < 4 * (rounds + 1); i++) {
+        uint8_t v[4];
+        memcpy(v, w + 4 * i - 4, 4);
+        if (i % nk == 0) { uint8_t f = v[0]; v[0] = s[v[1]] ^ rc; v[1] = s[v[2]]; v[2] = s[v[3]]; v[3] = s[f]; rc = snmp_mul2(rc); }
+        else if (nk > 6 && i % nk == 4) for (int k = 0; k < 4; k++) v[k] = s[v[k]];
+        for (int k = 0; k < 4; k++) w[4 * i + k] = w[4 * (i - nk) + k] ^ v[k];
+    }
+    memcpy(x, iv, 16);
+    for (size_t at = 0; at < n; at += 16) {
+        for (int i = 0; i < 16; i++) x[i] ^= w[i];
+        for (int r = 1; r <= rounds; r++) {
+            for (int i = 0; i < 16; i++) t[i] = s[x[(i + 4 * (i & 3)) & 15]];
+            for (int c = 0; c < 16; c += 4) {
+                uint8_t a = t[c] ^ t[c + 1] ^ t[c + 2] ^ t[c + 3];
+                for (int i = 0; i < 4; i++) x[c + i] = (r == rounds ? t[c + i] : (uint8_t)(t[c + i] ^ a ^ snmp_mul2(t[c + i] ^ t[c + ((i + 1) & 3)]))) ^ w[16 * r + c + i];
+            }
+        }
+        size_t k = n - at < 16 ? n - at : 16;
+        for (size_t i = 0; i < k; i++) {
+            uint8_t in = d[at + i];
+            d[at + i] = in ^ x[i];
+            x[i] = decrypt ? in : d[at + i];
+        }
+    }
+}
+
+/* ---- DES (FIPS 46-3); the tables count bits from 1 at the left ---- */
+static const uint8_t snmp_ip[64] = { 58,50,42,34,26,18,10,2, 60,52,44,36,28,20,12,4, 62,54,46,38,30,22,14,6, 64,56,48,40,32,24,16,8, 57,49,41,33,25,17,9,1, 59,51,43,35,27,19,11,3, 61,53,45,37,29,21,13,5, 63,55,47,39,31,23,15,7 };
+static const uint8_t snmp_p[32] = { 16,7,20,21,29,12,28,17,1,15,23,26,5,18,31,10,2,8,24,14,32,27,3,9,19,13,30,6,22,11,4,25 };
+static const uint8_t snmp_pc1[56] = { 57,49,41,33,25,17,9,1,58,50,42,34,26,18,10,2,59,51,43,35,27,19,11,3,60,52,44,36, 63,55,47,39,31,23,15,7,62,54,46,38,30,22,14,6,61,53,45,37,29,21,13,5,28,20,12,4 };
+static const uint8_t snmp_pc2[48] = { 14,17,11,24,1,5,3,28,15,6,21,10,23,19,12,4,26,8,16,7,27,20,13,2,41,52,31,37,47,55,30,40,51,45,33,48,44,49,39,56,34,53,46,42,50,36,29,32 };
+static const uint8_t snmp_s[8][64] = {
+{14,4,13,1,2,15,11,8,3,10,6,12,5,9,0,7,0,15,7,4,14,2,13,1,10,6,12,11,9,5,3,8,4,1,14,8,13,6,2,11,15,12,9,7,3,10,5,0,15,12,8,2,4,9,1,7,5,11,3,14,10,0,6,13},
+{15,1,8,14,6,11,3,4,9,7,2,13,12,0,5,10,3,13,4,7,15,2,8,14,12,0,1,10,6,9,11,5,0,14,7,11,10,4,13,1,5,8,12,6,9,3,2,15,13,8,10,1,3,15,4,2,11,6,7,12,0,5,14,9},
+{10,0,9,14,6,3,15,5,1,13,12,7,11,4,2,8,13,7,0,9,3,4,6,10,2,8,5,14,12,11,15,1,13,6,4,9,8,15,3,0,11,1,2,12,5,10,14,7,1,10,13,0,6,9,8,7,4,15,14,3,11,5,2,12},
+{7,13,14,3,0,6,9,10,1,2,8,5,11,12,4,15,13,8,11,5,6,15,0,3,4,7,2,12,1,10,14,9,10,6,9,0,12,11,7,13,15,1,3,14,5,2,8,4,3,15,0,6,10,1,13,8,9,4,5,11,12,7,2,14},
+{2,12,4,1,7,10,11,6,8,5,3,15,13,0,14,9,14,11,2,12,4,7,13,1,5,0,15,10,3,9,8,6,4,2,1,11,10,13,7,8,15,9,12,5,6,3,0,14,11,8,12,7,1,14,2,13,6,15,0,9,10,4,5,3},
+{12,1,10,15,9,2,6,8,0,13,3,4,14,7,5,11,10,15,4,2,7,12,9,5,6,1,13,14,0,11,3,8,9,14,15,5,2,8,12,3,7,0,4,10,1,13,11,6,4,3,2,12,9,5,15,10,11,14,1,7,6,0,8,13},
+{4,11,2,14,15,0,8,13,3,12,9,7,5,10,6,1,13,0,11,7,4,9,1,10,14,3,5,12,2,15,8,6,1,4,11,13,12,3,7,14,10,15,6,8,0,5,9,2,6,11,13,8,1,4,10,7,9,5,0,15,14,2,3,12},
+{13,2,8,4,6,15,11,1,10,9,3,14,5,0,12,7,1,15,13,8,10,3,7,4,12,5,6,11,0,14,9,2,7,11,4,1,9,12,14,2,0,6,10,13,15,3,5,8,2,1,14,7,4,10,8,13,15,12,9,0,3,5,6,11} };
+
+static uint64_t snmp_pick(uint64_t v, int width, const uint8_t *t, int n) {
+    uint64_t r = 0;
+    for (int i = 0; i < n; i++) r = r << 1 | (v >> (width - t[i]) & 1);
+    return r;
+}
+
+static uint64_t snmp_load8(const uint8_t *p) { uint64_t v = 0; for (int i = 0; i < 8; i++) v = v << 8 | p[i]; return v; }
+
+static void snmp_des_cbc(const uint8_t *key, const uint8_t *iv, uint8_t *d, size_t n, int decrypt) {
+    uint64_t k[16], cd = snmp_pick(snmp_load8(key), 64, snmp_pc1, 56), last = snmp_load8(iv);
+    uint8_t fp[64];
+    for (int i = 0; i < 64; i++) fp[snmp_ip[i] - 1] = (uint8_t)(i + 1);
+    uint32_t c = (uint32_t)(cd >> 28), e = (uint32_t)(cd & 0xfffffff);
+    for (int i = 0; i < 16; i++) {
+        int s = i < 2 || i == 8 || i == 15 ? 1 : 2;
+        c = (c << s | c >> (28 - s)) & 0xfffffff;
+        e = (e << s | e >> (28 - s)) & 0xfffffff;
+        k[i] = snmp_pick((uint64_t)c << 28 | e, 56, snmp_pc2, 48);
+    }
+    for (size_t at = 0; at + 8 <= n; at += 8) {
+        uint64_t in = snmp_load8(d + at), v = snmp_pick(decrypt ? in : in ^ last, 64, snmp_ip, 64);
+        uint32_t l = (uint32_t)(v >> 32), r = (uint32_t)v;
+        for (int i = 0; i < 16; i++) {
+            uint64_t sub = k[decrypt ? 15 - i : i];
+            uint32_t f = 0, wide = r >> 1 | r << 31;
+            for (int b = 0; b < 8; b++) {
+                uint32_t six = (snmp_rl(wide, 4 * b) >> 26 ^ (uint32_t)(sub >> (42 - 6 * b))) & 63;
+                f = f << 4 | snmp_s[b][(six & 32) | (six & 1) << 4 | (six >> 1 & 15)];
+            }
+            uint32_t t = l ^ (uint32_t)snmp_pick(f, 32, snmp_p, 32);
+            l = r; r = t;
+        }
+        v = snmp_pick((uint64_t)r << 32 | l, 64, fp, 64);
+        if (decrypt) { v ^= last; last = in; } else last = v;
+        for (int i = 0; i < 8; i++) d[at + i] = (uint8_t)(v >> (56 - 8 * i));
+    }
+}
+}
+
+private func kind(str $name) int {
+    my hash %k = ("md5" => 0, "sha" => 1, "sha224" => 2, "sha256" => 3, "sha384" => 4, "sha512" => 5);
+    if (!exists($k{$name})) { throw "Net::SNMP::Crypt: no hash '" . $name . "'"; }
+    return $k{$name};
+}
+
+func hash_length(str $name) int { my array @n = (16, 20, 28, 32, 48, 64); return $n[kind($name)]; }
+
+private func run(int $what, int $kind, str $a, str $b, str $c, int $size) str {
+    my scalar $r = undef;
+    __C__ {
+        char *x = strada_to_str(a), *y = strada_to_str(b), *z = strada_to_str(c);
+        size_t xn = strada_str_len(a), yn = strada_str_len(b), zn = strada_str_len(c);
+        int w = (int)strada_to_int(what), k = (int)strada_to_int(kind);
+        uint8_t out[64];
+        StradaValue *v = NULL;
+        if (w == 0) { snmp_hash h; snmp_hash_init(&h, k); snmp_hash_add(&h, (uint8_t *)x, xn); snmp_hash_end(&h, out); }
+        else if (w == 1) snmp_hmac(k, (uint8_t *)x, xn, (uint8_t *)y, yn, out);
+        else if (w == 2) snmp_localize(k, (uint8_t *)x, xn, (uint8_t *)y, yn, out);
+        else if (w == 3) { snmp_des_cbc((uint8_t *)x, (uint8_t *)y, (uint8_t *)z, zn, k); v = strada_new_str_len(z, zn); }
+        else { snmp_aes_cfb((uint8_t *)x, xn, (uint8_t *)y, (uint8_t *)z, zn, k); v = strada_new_str_len(z, zn); }
+        if (!v) v = strada_new_str_len((char *)out, (size_t)strada_to_int(size));
+        free(x); free(y); free(z);
+        strada_decref(r);
+        r = v;
+    }
+    return $r;
+}
+
+private func octets_only(str $s, str $what) void {
+    if (length($s) != core::byte_length($s)) { throw "Net::SNMP::Crypt: " . $what . " must be bytes"; }
+    if (core::byte_length($s) > 1048576) { throw "Net::SNMP::Crypt: " . $what . " is too long"; }
+}
+
+func digest(str $name, str $data) str { octets_only($data, "the data"); return run(0, kind($name), $data, "", "", hash_length($name)); }
+
+func hmac(str $name, str $key, str $data) str {
+    octets_only($key, "the key");
+    octets_only($data, "the data");
+    return run(1, kind($name), $key, $data, "", hash_length($name));
+}
+
+func localize(str $name, str $password, str $engine) str {
+    octets_only($password, "the password");
+    octets_only($engine, "the engine id");
+    if ($password eq "") { throw "Net::SNMP::Crypt: the password is empty"; }
+    return run(2, kind($name), $password, $engine, "", hash_length($name));
+}
+
+func extend(str $name, str $key, int $length) str {
+    while (core::byte_length($key) < $length) { $key = $key . Net::SNMP::Crypt::digest($name, $key); }
+    return core::byte_substr($key, 0, $length);
+}
+
+func des(str $key, str $iv, str $data, int $decrypt = 0) str {
+    foreach my str $s ($key, $iv, $data) { octets_only($s, "everything"); }
+    if (core::byte_length($key) != 8 || core::byte_length($iv) != 8) { throw "Net::SNMP::Crypt: DES needs a key and an iv of 8 bytes"; }
+    if (core::byte_length($data) % 8) { throw "Net::SNMP::Crypt: DES needs whole blocks of 8 bytes"; }
+    return run(3, $decrypt ? 1 : 0, $key, $iv, $data, 0);
+}
+
+func aes(str $key, str $iv, str $data, int $decrypt = 0) str {
+    foreach my str $s ($key, $iv, $data) { octets_only($s, "everything"); }
+    my int $n = core::byte_length($key);
+    if (($n != 16 && $n != 24 && $n != 32) || core::byte_length($iv) != 16) { throw "Net::SNMP::Crypt: AES needs a key of 16, 24 or 32 bytes and an iv of 16"; }
+    return run(4, $decrypt ? 1 : 0, $key, $iv, $data, 0);
+}

@@ -1,0 +1,204 @@
+/*
+ This file is part of net-snmp, a package for the Strada Language.
+ Copyright (c) 2026 Michael J. Flickinger
+
+ This program is free software: you can redistribute it and/or modify
+ it under the terms of the GNU General Public License as published by
+ the Free Software Foundation, version 2.
+
+ This program is distributed in the hope that it will be useful, but
+ WITHOUT ANY WARRANTY; without even the implied warranty of
+ MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the GNU
+ General Public License for more details.
+
+ You should have received a copy of the GNU General Public License
+ along with this program. If not, see <http://www.gnu.org/licenses/>.
+*/
+
+=head1 NAME
+
+Net::SNMP::USM - users, authentication and encryption of SNMPv3
+
+=head1 SYNOPSIS
+
+    use Net::SNMP::USM;
+    my $usm = Net::SNMP::USM->new({ user => "me", auth => "sha256", auth_password => "12345678" });
+    say($usm->level());      # 1
+
+=head1 DESCRIPTION
+
+For Net::SNMP; there is no need to use it directly. The User-based Security Model of RFC 3414, with AES (RFC 3826) and the SHA-2 hashes
+(RFC 7860).
+
+=over 4
+
+=item new(\%o)
+
+C<user>; C<auth>: a hash of L<Net::SNMP::Crypt>, with C<auth_password> or C<auth_key> (bytes, made for the device); C<priv>:
+C<des>, C<aes128>, C<aes192>, C<aes256>, with C<priv_password> or C<priv_key>.
+
+=item wrap(ID, SCOPED, MAX_SIZE), unwrap(MESSAGE)
+
+Makes a message, and takes one apart: C<id>, C<level>, C<scoped>. A message that is not signed, encrypted and dated as it must be
+is thrown.
+
+=item engine(), learn(ENGINE, BOOTS, TIME), level()
+
+The device this object talks to. The level is 0, 1 (signed) or 3 (signed and encrypted).
+
+=back
+
+=head1 SEE ALSO
+
+L<Net::SNMP>
+
+=cut
+
+package Net::SNMP::USM;
+
+use Net::SNMP::BER;
+use Net::SNMP::Crypt;
+
+private func mac_length(str $name) int {
+    my hash %n = ("md5" => 12, "sha" => 12, "sha224" => 16, "sha256" => 24, "sha384" => 32, "sha512" => 48);
+    return $n{$name};
+}
+
+private func key_length(str $priv) int { return $priv eq "aes192" ? 24 : ($priv eq "aes256" ? 32 : 16); }
+
+func new(str $class, scalar $o) scalar {
+    my hash %s = %{$o};
+    $s{"engine"} = "";
+    $s{"boots"} = 0;
+    $s{"time"} = 0;
+    $s{"at"} = 0;
+    $s{"synced"} = 0;
+    my array @r = core::unpack("NN", core::random_bytes(8));
+    $s{"salt"} = ($r[0] & 2147483647) * 4294967296 + $r[1];
+    if (defined($s{"auth"})) {
+        if (defined($s{"auth_key"}) && core::byte_length($s{"auth_key"}) != Net::SNMP::Crypt::hash_length($s{"auth"})) { throw "Net::SNMP: a key for " . $s{"auth"} . " has " . Net::SNMP::Crypt::hash_length($s{"auth"}) . " bytes"; }
+        if (defined($s{"priv_key"})) {
+            my int $n = key_length($s{"priv"});
+            if (core::byte_length($s{"priv_key"}) < $n) { throw "Net::SNMP: a key for " . $s{"priv"} . " has " . $n . " bytes"; }
+            $s{"priv_key"} = core::byte_substr($s{"priv_key"}, 0, $n);
+        }
+    }
+    return bless(\%s, $class);
+}
+
+func level(scalar $self) int { return defined($self->{"auth"}) ? (defined($self->{"priv"}) ? 3 : 1) : 0; }
+func engine(scalar $self) str { return $self->{"engine"}; }
+
+func learn(scalar $self, str $engine, int $boots, int $time) void {
+    if ($engine ne $self->{"engine"}) {
+        my int $n = core::byte_length($engine);
+        if ($n < 5 || $n > 32) { throw "Net::SNMP: bad message: an engine id of " . $n . " bytes"; }
+        $self->{"engine"} = $engine;
+        $self->{"synced"} = 0;
+        if (defined($self->{"auth"}) && defined($self->{"auth_password"})) { $self->{"auth_key"} = Net::SNMP::Crypt::localize($self->{"auth"}, $self->{"auth_password"}, $engine); }
+        if (defined($self->{"priv"}) && defined($self->{"priv_password"})) {
+            $self->{"priv_key"} = Net::SNMP::Crypt::extend($self->{"auth"}, Net::SNMP::Crypt::localize($self->{"auth"}, $self->{"priv_password"}, $engine), key_length($self->{"priv"}));
+        }
+    }
+    $self->{"boots"} = $boots;
+    $self->{"time"} = $time;
+    $self->{"at"} = core::mono_ms();
+}
+
+private func now(scalar $self) int { return $self->{"time"} + int((core::mono_ms() - $self->{"at"}) / 1000); }
+
+private func xor_bytes(str $a, str $b) str {
+    my str $r = "";
+    for (my int $i = 0; $i < core::byte_length($a); $i++) { $r .= core::byte(core::get_byte($a, $i) ^ core::get_byte($b, $i)); }
+    return $r;
+}
+
+private func cipher(scalar $self, str $data, str $salt, int $boots, int $time, int $decrypt) str {
+    my str $k = $self->{"priv_key"};
+    if ($self->{"priv"} eq "des") {
+        return Net::SNMP::Crypt::des(core::byte_substr($k, 0, 8), xor_bytes(core::byte_substr($k, 8, 8), $salt), $data, $decrypt);
+    }
+    return Net::SNMP::Crypt::aes($k, core::pack("NN", $boots, $time) . $salt, $data, $decrypt);
+}
+
+# A message without engine asks a device who it is: it goes out unsigned and without a user
+func wrap(scalar $self, int $id, str $scoped, int $max) str {
+    my int $known = $self->{"engine"} ne "";
+    my int $level = $known ? $self->level() : 0;
+    my int $boots = $self->{"boots"};
+    my int $time = $known ? now($self) : 0;
+    my str $salt = "";
+    my str $data = $scoped;
+    if ($level == 3) {
+        $self->{"salt"} = $self->{"salt"} == 9223372036854775807 ? 0 : $self->{"salt"} + 1;
+        if ($self->{"priv"} eq "des") {
+            $salt = core::pack("NN", $boots, $self->{"salt"} & 4294967295);
+            $data .= core::byte(0) x ((8 - core::byte_length($data) % 8) % 8);
+        } else { $salt = core::pack("q>", $self->{"salt"}); }
+        $data = Net::SNMP::BER::octets(cipher($self, $data, $salt, $boots, $time, 0));
+    }
+    my str $head = Net::SNMP::BER::integer(3) . Net::SNMP::BER::sequence(Net::SNMP::BER::integer($id), Net::SNMP::BER::integer($max), Net::SNMP::BER::octets(core::byte($level | 4)), Net::SNMP::BER::integer(3));
+    my int $n = $level ? mac_length($self->{"auth"}) : 0;
+    my str $first = Net::SNMP::BER::octets($self->{"engine"}) . Net::SNMP::BER::integer($boots) . Net::SNMP::BER::integer($time) . Net::SNMP::BER::octets($known ? $self->{"user"} : "");
+    my str $msg = "";
+    my str $mac = core::byte(0) x $n;
+    foreach my int $round (0 .. ($level ? 1 : 0)) {
+        my str $sec = Net::SNMP::BER::sequence($first, Net::SNMP::BER::octets($mac), Net::SNMP::BER::octets($salt));
+        $msg = Net::SNMP::BER::sequence($head, Net::SNMP::BER::octets($sec), $data);
+        if ($level && !$round) { $mac = core::byte_substr(Net::SNMP::Crypt::hmac($self->{"auth"}, $self->{"auth_key"}, $msg), 0, $n); }
+    }
+    return $msg;
+}
+
+private func same(str $a, str $b) int {
+    if (core::byte_length($a) != core::byte_length($b)) { return 0; }
+    my int $d = 0;
+    for (my int $i = 0; $i < core::byte_length($a); $i++) { $d = $d | (core::get_byte($a, $i) ^ core::get_byte($b, $i)); }
+    return $d == 0 ? 1 : 0;
+}
+
+private func refuse(str $why) void { throw "Net::SNMP: bad message: " . $why; }
+
+func unwrap(scalar $self, str $bytes) scalar {
+    my $m = Net::SNMP::BER::read_element(Net::SNMP::BER::reader($bytes), 48);
+    if (Net::SNMP::BER::read_int($m) != 3) { refuse("not SNMPv3"); }
+    my $h = Net::SNMP::BER::read_element($m, 48);
+    my int $id = Net::SNMP::BER::read_int($h);
+    Net::SNMP::BER::read_int($h);
+    my str $flags = Net::SNMP::BER::read_octets($h);
+    my int $model = Net::SNMP::BER::read_int($h);
+    if (core::byte_length($flags) != 1 || $model != 3) { refuse("not made for the user-based security model"); }
+    my int $level = core::get_byte($flags, 0) & 3;
+    if ($level == 2) { refuse("encrypted and not signed"); }
+    my $s = Net::SNMP::BER::read_element(Net::SNMP::BER::read_element($m, 4), 48);
+    my str $engine = Net::SNMP::BER::read_octets($s);
+    my int $boots = Net::SNMP::BER::read_int($s);
+    my int $time = Net::SNMP::BER::read_int($s);
+    my str $user = Net::SNMP::BER::read_octets($s);
+    my str $mac = Net::SNMP::BER::read_octets($s);
+    my int $mac_end = $s->{"p"};
+    my str $salt = Net::SNMP::BER::read_octets($s);
+    if ($boots < 0 || $boots > 2147483647 || $time < 0 || $time > 2147483647) { refuse("a time it cannot have"); }
+    my hash %r = ("id" => $id, "level" => $level, "engine" => $engine, "boots" => $boots, "time" => $time, "user" => $user);
+    if ($level > $self->level()) { refuse("signed or encrypted, and there is no password for that"); }
+    if ($level) {
+        if ($engine ne $self->{"engine"}) { refuse("from another device"); }
+        if ($user ne $self->{"user"}) { refuse("for another user"); }
+        my int $n = mac_length($self->{"auth"});
+        if (core::byte_length($mac) != $n) { refuse("a signature of " . core::byte_length($mac) . " bytes"); }
+        my str $blank = core::byte_substr($bytes, 0, $mac_end - $n) . core::byte(0) x $n . core::byte_substr($bytes, $mac_end, core::byte_length($bytes) - $mac_end);
+        if (!same($mac, core::byte_substr(Net::SNMP::Crypt::hmac($self->{"auth"}, $self->{"auth_key"}, $blank), 0, $n))) { refuse("the signature is wrong"); }
+        my int $was = now($self);
+        if (!$self->{"synced"} || $boots > $self->{"boots"} || ($boots == $self->{"boots"} && $time > $was)) {
+            learn($self, $engine, $boots, $time);
+            $self->{"synced"} = 1;
+        } elsif ($boots < $self->{"boots"} || $time < $was - 150) { refuse("it is too old"); }
+    }
+    if ($level == 3) {
+        my str $c = Net::SNMP::BER::read_octets($m);
+        if (core::byte_length($salt) != 8) { refuse("a salt of " . core::byte_length($salt) . " bytes"); }
+        if ($self->{"priv"} eq "des" && core::byte_length($c) % 8) { refuse("DES needs whole blocks"); }
+        $r{"scoped"} = Net::SNMP::BER::reader(cipher($self, $c, $salt, $boots, $time, 1));
+    } else { $r{"scoped"} = $m; }
+    return \%r;
+}

@@ -1,0 +1,258 @@
+/*
+ This file is part of net-snmp, a package for the Strada Language.
+ Copyright (c) 2026 Michael J. Flickinger
+
+ This program is free software: you can redistribute it and/or modify
+ it under the terms of the GNU General Public License as published by
+ the Free Software Foundation, version 2.
+
+ This program is distributed in the hope that it will be useful, but
+ WITHOUT ANY WARRANTY; without even the implied warranty of
+ MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the GNU
+ General Public License for more details.
+
+ You should have received a copy of the GNU General Public License
+ along with this program. If not, see <http://www.gnu.org/licenses/>.
+*/
+
+=head1 NAME
+
+Net::SNMP::BER - the encoding of SNMP messages
+
+=head1 SYNOPSIS
+
+    use Net::SNMP::BER;
+    my str $b = Net::SNMP::BER::oid("1.3.6.1.2.1");
+    my $r = Net::SNMP::BER::reader($b);
+    say(Net::SNMP::BER::read_oid($r));     # 1.3.6.1.2.1
+
+=head1 DESCRIPTION
+
+For Net::SNMP. The writing functions return bytes: C<element(TAG, BODY)>, C<integer(N)>, C<octets(BYTES)>, C<oid(TEXT)>,
+C<sequence(BYTES, ...)>, C<value(TYPE, VALUE)>. The reading functions take a reader and move it on: C<read_element(R, TAG)> gives a reader for
+what is inside, C<read_octets(R)>, C<read_int(R)>, C<read_oid(R)>, C<read_value(R)> gives C<[TYPE, VALUE]>. Whatever is not
+right (lengths that go too far, numbers that are too large, a wrong tag) is thrown.
+
+=head1 SEE ALSO
+
+L<Net::SNMP>
+
+=cut
+
+package Net::SNMP::BER;
+
+private func broken(str $why) void { throw "Net::SNMP: bad message: " . $why; }
+
+func element(int $tag, str $body) str {
+    my int $n = core::byte_length($body);
+    if ($n < 128) { return core::pack("CC", $tag, $n) . $body; }
+    if ($n < 256) { return core::pack("CCC", $tag, 129, $n) . $body; }
+    if ($n < 65536) { return core::pack("CCn", $tag, 130, $n) . $body; }
+    return core::pack("CCN", $tag, 132, $n) . $body;
+}
+
+private func signed(int $v) str {
+    my str $b = core::pack("q>", $v);
+    my int $i = 0;
+    while ($i < 7) {
+        my int $c = core::get_byte($b, $i);
+        my int $next = core::get_byte($b, $i + 1);
+        if (!(($c == 0 && $next < 128) || ($c == 255 && $next > 127))) { last; }
+        $i++;
+    }
+    return core::byte_substr($b, $i, 8 - $i);
+}
+
+func integer(int $v) str { return element(2, signed($v)); }
+func octets(str $v) str { return element(4, $v); }
+func sequence(str ...@parts) str { return element(48, join("", @parts)); }
+
+# "1.3.6" or ".1.3.6"; [numbers] or what is wrong
+func oid_numbers(str $text) scalar {
+    if ($text !~ /^\.?\d+(?:\.\d+)*$/) { return "'" . $text . "' is no OID (numbers and dots)"; }
+    my array @n = split("\\.", $text =~ /^\./ ? substr($text, 1) : $text);
+    if (scalar(@n) > 128) { return "an OID has at most 128 numbers"; }
+    foreach my str $x (@n) { if (length($x) > 10 || int($x) > 4294967295) { return "'" . $text . "' has a number above 4294967295"; } }
+    if (int($n[0]) > 2 || (int($n[0]) < 2 && scalar(@n) > 1 && int($n[1]) > 39)) { return "'" . $text . "' does not begin like an OID"; }
+    return \@n;
+}
+
+func oid(str $text) str {
+    my $n = oid_numbers($text);
+    if (!ref($n)) { throw "Net::SNMP: " . $n; }
+    my str $b = "";
+    for (my int $i = 0; $i < scalar(@{$n}); $i++) {
+        my int $v = int($n->[$i]);
+        if ($i == 0) { $v = $v * 40 + (scalar(@{$n}) > 1 ? int($n->[1]) : 0); $i = 1; }
+        my str $s = core::byte($v & 127);
+        while ($v > 127) { $v = $v >> 7; $s = core::byte(128 | ($v & 127)) . $s; }
+        $b .= $s;
+    }
+    return element(6, $b);
+}
+
+private func unsigned(int $type, str $v, str $max, str $name) str {
+    my str $t = $v;
+    $t =~ s/^0+(?=\d)//;
+    if ($t !~ /^\d+$/ || length($t) > length($max) || (length($t) == length($max) && $t gt $max)) { throw "Net::SNMP: '" . $v . "' is no " . $name . " (0 to " . $max . ")"; }
+    # in two halves: a number above 2**63 is no int
+    my str $b = "";
+    if (length($t) < 19) { $b = core::pack("q>", int($t)); }
+    else {
+        my int $hi = 0;
+        my int $lo = 0;
+        foreach my str $d (split("", $t)) {
+            $lo = $lo * 10 + int($d);
+            $hi = $hi * 10 + ($lo >> 32);
+            $lo = $lo & 4294967295;
+        }
+        $b = core::pack("NN", $hi, $lo);
+    }
+    my int $i = 0;
+    while ($i < 7 && core::get_byte($b, $i) == 0) { $i++; }
+    $b = core::byte_substr($b, $i, 8 - $i);
+    return element($type, core::get_byte($b, 0) > 127 ? core::byte(0) . $b : $b);
+}
+
+func value(int $type, scalar $v) str {
+    if ($type == 5) { return element(5, ""); }
+    if (!defined($v)) { throw "Net::SNMP: a value of type " . $type . " is undef"; }
+    my str $t = "" . $v;
+    if ($type == 2) {
+        if ($t !~ /^-?\d{1,10}$/ || int($t) > 2147483647 || int($t) < -2147483648) { throw "Net::SNMP: '" . $t . "' is no INTEGER (-2147483648 to 2147483647)"; }
+        return integer(int($t));
+    }
+    if ($type == 4 || $type == 68) { return element($type, $t); }
+    if ($type == 6) { return oid($t); }
+    if ($type == 64) {
+        my array @n = split("\\.", $t);
+        my str $b = "";
+        foreach my str $x (@n) { if ($x !~ /^\d{1,3}$/ || int($x) > 255) { throw "Net::SNMP: '" . $t . "' is no IPv4 address"; } $b .= core::byte(int($x)); }
+        if (scalar(@n) != 4) { throw "Net::SNMP: '" . $t . "' is no IPv4 address"; }
+        return element(64, $b);
+    }
+    if ($type == 65) { return unsigned(65, $t, "4294967295", "Counter32"); }
+    if ($type == 66) { return unsigned(66, $t, "4294967295", "Gauge32"); }
+    if ($type == 67) { return unsigned(67, $t, "4294967295", "TimeTicks"); }
+    if ($type == 70) { return unsigned(70, $t, "18446744073709551615", "Counter64"); }
+    throw "Net::SNMP: no type " . $type . " for a value";
+}
+
+# ---- reading ----
+
+func reader(str $bytes) scalar { return { d => $bytes, p => 0, e => core::byte_length($bytes) }; }
+
+func at_end(scalar $r) int { return $r->{"p"} >= $r->{"e"} ? 1 : 0; }
+func next_tag(scalar $r) int { return $r->{"p"} < $r->{"e"} ? core::get_byte($r->{"d"}, $r->{"p"}) : -1; }
+
+# moves to the content of the next element, returns its length
+private func open_element(scalar $r, int $tag) int {
+    my int $p = $r->{"p"};
+    my int $e = $r->{"e"};
+    if ($p + 2 > $e) { broken("it ends too early"); }
+    my int $t = core::get_byte($r->{"d"}, $p);
+    if ($tag >= 0 && $t != $tag) { broken("tag " . $t . " where " . $tag . " belongs"); }
+    my int $n = core::get_byte($r->{"d"}, $p + 1);
+    $p += 2;
+    if ($n > 127) {
+        my int $k = $n - 128;
+        if ($k < 1 || $k > 4 || $p + $k > $e) { broken("a length it cannot have"); }
+        $n = 0;
+        for (my int $i = 0; $i < $k; $i++) { $n = $n * 256 + core::get_byte($r->{"d"}, $p + $i); }
+        $p += $k;
+    }
+    if ($n > $e - $p) { broken("a length that goes past the end"); }
+    $r->{"p"} = $p;
+    return $n;
+}
+
+func read_element(scalar $r, int $tag) scalar {
+    my int $n = open_element($r, $tag);
+    my int $p = $r->{"p"};
+    $r->{"p"} = $p + $n;
+    return { d => $r->{"d"}, p => $p, e => $p + $n };
+}
+
+func read_octets(scalar $r, int $tag = 4) str {
+    my int $n = open_element($r, $tag);
+    my int $p = $r->{"p"};
+    $r->{"p"} = $p + $n;
+    return core::byte_substr($r->{"d"}, $p, $n);
+}
+
+func read_int(scalar $r, int $tag = 2) int {
+    my int $n = open_element($r, $tag);
+    if ($n < 1 || $n > 8) { broken("a number of " . $n . " bytes"); }
+    my int $p = $r->{"p"};
+    my int $v = core::get_byte($r->{"d"}, $p);
+    if ($v > 127) { $v -= 256; }
+    for (my int $i = 1; $i < $n; $i++) { $v = ($v << 8) | core::get_byte($r->{"d"}, $p + $i); }
+    $r->{"p"} = $p + $n;
+    return $v;
+}
+
+# Some devices send large counters as negative numbers: with FIX they are read as what was meant
+func read_unsigned(scalar $r, int $tag, int $size, int $fix = 1) scalar {
+    my int $n = open_element($r, $tag);
+    my int $p = $r->{"p"};
+    if ($n < 1 || $n > $size + 1 || ($n == $size + 1 && core::get_byte($r->{"d"}, $p) != 0)) { broken("a counter of " . $n . " bytes"); }
+    $r->{"p"} = $p + $n;
+    my int $neg = $n <= $size && core::get_byte($r->{"d"}, $p) > 127;
+    my str $b = core::byte($neg ? 255 : 0) x (9 - $n) . core::byte_substr($r->{"d"}, $p, $n);
+    $b = core::byte_substr($b, 1, 8);
+    if ($neg && $fix && $size == 4) { $b = core::byte(0) x 4 . core::byte_substr($b, 4, 4); }
+    if ($neg && !$fix) { my array @s = core::unpack("q>", $b); return $s[0]; }
+    my array @v = core::unpack("NN", $b);
+    my scalar $hi = $v[0];
+    return $hi * 4294967296 + $v[1];
+}
+
+func read_oid(scalar $r) str {
+    my int $n = open_element($r, 6);
+    my int $p = $r->{"p"};
+    my int $end = $p + $n;
+    $r->{"p"} = $end;
+    if ($n < 1) { return "0.0"; }
+    my array @n = ();
+    while ($p < $end) {
+        my int $v = 0;
+        my int $c = 128;
+        while ($c > 127) {
+            if ($p >= $end) { broken("an OID that ends too early"); }
+            $c = core::get_byte($r->{"d"}, $p);
+            $p++;
+            $v = ($v << 7) | ($c & 127);
+            if ($v > 4294967375) { broken("a number in an OID that is too large"); }
+        }
+        if (scalar(@n) == 0) {
+            my int $first = $v < 40 ? 0 : ($v < 80 ? 1 : 2);
+            push(@n, $first, $v - $first * 40);
+        } else {
+            push(@n, $v);
+            if (scalar(@n) > 128) { broken("an OID of more than 128 numbers"); }
+        }
+    }
+    return join(".", @n);
+}
+
+# [type, value]; FIX as above
+func read_value(scalar $r, int $fix = 1) scalar {
+    my int $t = next_tag($r);
+    if ($t == 2) { return [2, read_int($r)]; }
+    if ($t == 4 || $t == 68) { return [$t, read_octets($r, $t)]; }
+    if ($t == 6) { return [6, read_oid($r)]; }
+    if ($t == 64) {
+        my str $b = read_octets($r, 64);
+        if (core::byte_length($b) != 4) { broken("an address of " . core::byte_length($b) . " bytes"); }
+        my array @n = core::unpack("C4", $b);
+        return [64, join(".", @n)];
+    }
+    if ($t == 65 || $t == 66 || $t == 67) { return [$t, read_unsigned($r, $t, 4, $fix)]; }
+    if ($t == 70) { return [70, read_unsigned($r, 70, 8, $fix)]; }
+    if ($t == 5 || ($t >= 128 && $t <= 130)) {
+        if (core::byte_length(read_octets($r, $t))) { broken("an empty value that is not empty"); }
+        return [$t, ""];
+    }
+    broken($t < 0 ? "a value is missing" : "a value of type " . $t);
+    return undef;
+}

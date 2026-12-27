@@ -1,0 +1,205 @@
+/*
+ This file is part of net-snmp, a package for the Strada Language.
+ Copyright (c) 2026 Michael J. Flickinger
+
+ This program is free software: you can redistribute it and/or modify
+ it under the terms of the GNU General Public License as published by
+ the Free Software Foundation, version 2.
+
+ This program is distributed in the hope that it will be useful, but
+ WITHOUT ANY WARRANTY; without even the implied warranty of
+ MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the GNU
+ General Public License for more details.
+
+ You should have received a copy of the GNU General Public License
+ along with this program. If not, see <http://www.gnu.org/licenses/>.
+*/
+
+# Without a device: encoding, signatures, damaged messages, and a small agent in a child process that misbehaves
+use Net::SNMP qw(INTEGER OCTET_STRING COUNTER32 GAUGE32 TIMETICKS COUNTER64 IPADDRESS OBJECT_IDENTIFIER);
+use Net::SNMP::BER;
+use Net::SNMP::USM;
+use Net::SNMP::Crypt;
+use Test;
+
+func h(str $s) str { my array @l = core::unpack("H*", $s); return "" . $l[0]; }
+func u(str $s) str { return core::pack("H*", $s); }
+
+func encoding() void {
+    my hash %v = ("0" => "020100", "127" => "02017f", "128" => "02020080", "-1" => "0201ff", "-128" => "020180", "-129" => "0202ff7f", "2147483647" => "02047fffffff", "-2147483648" => "020480000000");
+    foreach my str $k (keys(%v)) { Test::is(h(Net::SNMP::BER::value(2, $k)), $v{$k}, "INTEGER " . $k); Test::is(Net::SNMP::BER::read_value(Net::SNMP::BER::reader(u($v{$k})))->[1], $k); }
+    my hash %c = ("0" => "460100", "255" => "460200ff", "4294967296" => "46050100000000", "9223372036854775807" => "46087fffffffffffffff", "9223372036854775808" => "4609008000000000000000", "18446744073709551615" => "460900ffffffffffffffff");
+    foreach my str $k (keys(%c)) { Test::is(h(Net::SNMP::BER::value(70, $k)), $c{$k}, "Counter64 " . $k); Test::is(Net::SNMP::BER::read_value(Net::SNMP::BER::reader(u($c{$k})))->[1], $k); }
+    Test::is(h(Net::SNMP::BER::value(66, "0004294967295")), "420500ffffffff");
+    my hash %o = ("1.3.6.1.4.1.2680.1.2.7.3.2.0" => "060d2b0601040194780102070302" . "00", "2.999.3" => "0603883703", "1.3" => "06012b", "0.0" => "060100", "2.4294967295.4294967295" => "060a908080804f8fffffff7f", "1.2.840.113549" => "06062a864886f70d");
+    foreach my str $k (keys(%o)) { Test::is(h(Net::SNMP::BER::oid($k)), $o{$k}, $k); Test::is(Net::SNMP::BER::read_oid(Net::SNMP::BER::reader(u($o{$k}))), $k); }
+    foreach my int $n (127, 128, 255, 256, 65535, 65536) { my str $e = Net::SNMP::BER::octets("x" x $n); Test::is(core::byte_length(Net::SNMP::BER::read_octets(Net::SNMP::BER::reader($e))), $n); }
+    Test::is(Net::SNMP::BER::read_value(Net::SNMP::BER::reader(u("4104ffffffff")))->[1], 4294967295, "a counter sent as a negative number");
+    Test::is(Net::SNMP::BER::read_value(Net::SNMP::BER::reader(u("4104ffffffff")), 0)->[1], -1);
+    foreach my str $b ("", "02", "0201", "020500", "0200", "0209010203040506070809", "0480", "0484ffffffff", "0485000000000100", "0601ff", "06028080", "0606908080808f7f", "4003010203", "410601020304050" . "6", "0501" . "00", "3000", "ff00", "460a00000000000000000000") {
+        Test::throws(func () { Net::SNMP::BER::read_value(Net::SNMP::BER::reader(u($b))); }, "bad message", "damaged: " . $b);
+    }
+    foreach my $x ([2, "2147483648"], [2, "1x"], [2, ""], [65, "-1"], [65, "4294967296"], [70, "18446744073709551616"], [70, "1" x 40], [64, "1.2.3"], [64, "1.2.3.256"], [64, "::1"], [6, "sysName"], [6, "3.1"], [6, "1.40"], [6, "1.3.4294967296"], [6, "1" . ".1" x 128], [9, 1], [4, undef]) {
+        Test::throws(func () { Net::SNMP::BER::value($x->[0], $x->[1]); }, "^Net::SNMP: ", "no value of type " . $x->[0]);
+    }
+}
+
+func functions() void {
+    Test::is(join("|", map { Net::SNMP::ticks_to_time($_); } (0, 1, 100, 150, 6000, 6100, 12345, 360000, 720001, 8640000, 17280000, 4294967295)),
+        "0.00 seconds|0.01 seconds|1.00 second|1.50 seconds|1 minute, 00.00|1 minute, 01.00|2 minutes, 03.45|1 hour, 00:00.00|2 hours, 00:00.01|1 day, 00:00:00.00|2 days, 00:00:00.00|497 days, 02:27:52.95");
+    Test::is(join(" ", Net::SNMP::oid_lex_sort("1.10", "1.9", ".1.9.1", "1.9.0.5", "1.2")), "1.2 1.9 1.9.0.5 .1.9.1 1.10");
+    Test::is(join("", Net::SNMP::oid_base_match("1.3", "1.3"), Net::SNMP::oid_base_match(".1.3", "1.3.5"), Net::SNMP::oid_base_match("1.3", "1.33"), Net::SNMP::oid_base_match("1.3.1", "1.3")), "1100");
+    Test::is(Net::SNMP::snmp_type_ntop(70) . Net::SNMP::snmp_type_ntop(200), "Counter64?? [0xc8]");
+}
+
+func security() void {
+    # RFC 3414 A.3 and A.5
+    my str $e = u("000000000000000000000002");
+    Test::is(h(Net::SNMP::Crypt::localize("md5", "maplesyrup", $e)), "526f5eed9fcce26f8964c2930787d82b");
+    Test::is(h(Net::SNMP::Crypt::localize("sha", "maplesyrup", $e)), "6695febc9288e36282235fc7151f128497b38f3f");
+    Test::is(h(Net::SNMP::Crypt::digest("sha512", "abc")), "ddaf35a193617abacc417349ae20413112e6fa4e89a97ea20a9eeee64b55d39a2192992a274fc1a836ba3c23a3feebbd454d4423643ce80e2a9ac94fa54ca49f");
+    foreach my str $p ("", "des", "aes128", "aes256") {
+        my hash %o = ("user" => "bob", "auth" => "sha256", "auth_password" => "password-1");
+        if ($p ne "") { $o{"priv"} = $p; $o{"priv_password"} = "password-2"; }
+        my $dev = Net::SNMP::USM->new(\%o);
+        my $me = Net::SNMP::USM->new(\%o);
+        my str $eng = u("80001f8880aabbccdd");
+        $dev->learn($eng, 5, 1000);
+        $me->learn($eng, 5, 400);
+        my str $text = Net::SNMP::BER::sequence(Net::SNMP::BER::octets("hello"));
+        my str $m = $dev->wrap(7, $text, 1500);
+        my $r = $me->unwrap($m);
+        Test::is(join(" ", $r->{"id"}, $r->{"level"}, Net::SNMP::BER::read_octets(Net::SNMP::BER::read_element($r->{"scoped"}, 48))), "7 " . $me->level() . " hello", "there and back " . $p);
+        if ($p ne "") { Test::ok(core::byte_index($m, "hello") < 0); }
+        my int $bad = 0;
+        my int $n = core::byte_length($m);
+        for (my int $i = 0; $i < $n; $i++) {
+            my str $x = core::byte_substr($m, 0, $i) . core::byte(core::get_byte($m, $i) ^ 1) . core::byte_substr($m, $i + 1, $n - $i - 1);
+            try { my $y = $me->unwrap($x); if ($y->{"level"} == $me->level()) { $bad++; } } catch ($err) { }
+            try { $me->unwrap(core::byte_substr($m, 0, $i)); $bad++; } catch ($err) { }
+        }
+        Test::is($bad, 0, "no changed byte is accepted");
+        $dev->learn($eng, 5, 800);
+        Test::throws(func () { $me->unwrap($dev->wrap(8, $text, 1500)); }, "too old");
+        $dev->learn($eng, 4, 5000);
+        Test::throws(func () { $me->unwrap($dev->wrap(8, $text, 1500)); }, "too old");
+        $dev->learn($eng, 6, 1);
+        Test::is($me->unwrap($dev->wrap(8, $text, 1500))->{"boots"}, 6, "the device has started again");
+    }
+}
+
+# An agent whose community says how it behaves
+func agent(int $port, int $parent) void {
+    my $s = core::udp_server($port);
+    my int $count = 0;
+    while (core::getppid() == $parent) {
+        my hash %fd = ("fd" => core::socket_fd($s), "events" => 1);
+        if (core::poll([\%fd], 500) <= 0) { next; }
+        my $q = core::udp_recvfrom($s, 65535);
+        my $m = Net::SNMP::BER::read_element(Net::SNMP::BER::reader($q->{"data"}), 48);
+        my int $v = Net::SNMP::BER::read_int($m);
+        my str $how = Net::SNMP::BER::read_octets($m);
+        my $p = Net::SNMP::BER::read_element($m, Net::SNMP::BER::next_tag($m));
+        my int $id = Net::SNMP::BER::read_int($p);
+        my $send = func (int $i, str $name, int $status, str $binds) {
+            my str $b = Net::SNMP::BER::sequence(Net::SNMP::BER::integer($v), Net::SNMP::BER::octets($name), Net::SNMP::BER::element(162, Net::SNMP::BER::integer($i) . Net::SNMP::BER::integer($status) . Net::SNMP::BER::integer($status ? 1 : 0) . Net::SNMP::BER::element(48, $binds)));
+            core::udp_sendto($s, $b, "127.0.0.1", $q->{"port"});
+        };
+        my $bind = func (str $oid, int $x) { return Net::SNMP::BER::sequence(Net::SNMP::BER::oid($oid), Net::SNMP::BER::value(2, $x)); };
+        $count++;
+        if ($how eq "noise") {
+            core::udp_sendto($s, "garbage", "127.0.0.1", $q->{"port"});
+            core::udp_sendto($s, "", "127.0.0.1", $q->{"port"});
+            $send->($id + 1, $how, 0, $bind->("1.3.6.1", 1));
+            $send->($id, "other", 0, $bind->("1.3.6.1", 2));
+            $send->($id, $how, 0, $bind->("1.3.6.1", 3));
+        } elsif ($how eq "second") { if ($count % 2 == 0) { $send->($id, $how, 0, $bind->("1.3.6.1", 4)); } }
+        elsif ($how eq "circle") { $send->($id, $how, 0, $bind->("1.3.6.1.5", 1)); }
+        elsif ($how eq "few") { $send->($id, $how, 0, ""); }
+        elsif ($how eq "large") { $send->($id, $how, 0, join("", map { $bind->("1.3.6.1." . $_, $_); } (1 .. 3000))); }
+        elsif ($how eq "status") { $send->($id, $how, 99, ""); }
+        elsif ($how eq "broken") { core::udp_sendto($s, core::byte_substr($q->{"data"}, 0, 20), "127.0.0.1", $q->{"port"}); }
+    }
+}
+
+func behaviour() void {
+    my $probe = core::udp_server(0);
+    my int $port = core::getsockname($probe)->{"port"};
+    core::close($probe);
+    core::flush(STDOUT);
+    my int $me = core::getpid();
+    my int $pid = core::fork();
+    if ($pid == 0) { try { agent($port, $me); } catch ($e) { } core::_exit(0); }
+    core::usleep(200000);
+    my $s = func (str $c) { return Net::SNMP->session(hostname => "127.0.0.1:" . $port, version => 2, community => $c, timeout => 1); };
+    my $q = func (str $c) { my $x = $s->($c); my $r = $x->get_request(-varbindlist => ["1.3.6.1"]); return defined($r) ? join(",", values(%{$r})) : $x->error(); };
+    Test::is($q->("noise"), "3", "only the right answer counts");
+    my int $t = core::mono_ms();
+    foreach my int $i (1 .. 2) { Test::is($q->("second"), "4", "asked again"); }
+    Test::ok(core::mono_ms() - $t >= 900);
+    Test::is($q->("status"), "the device says ??(99) for value 1");
+    Test::is($q->("broken"), "no answer from '127.0.0.1' (bad message: a length that goes past the end)");
+    my $x = $s->("circle");
+    Test::ok(!defined($x->get_table(-baseoid => "1.3.6.1")) && $x->error() =~ /circles/, "the device goes in circles");
+    $x = $s->("few");
+    Test::ok(!defined($x->get_table(-baseoid => "1.3.6.1")) && $x->error() =~ /fewer/);
+    $x = $s->("large");
+    $x->timeout(30);
+    Test::is(scalar(keys(%{$x->get_request(-varbindlist => ["1.3"])})), 3000, "a large answer");
+    core::kill($pid, 9);
+    core::waitpid($pid, 0);
+    $x = $s->("noise");
+    $x->retries(0);
+    Test::ok(!defined($x->get_request(-varbindlist => ["1.3.6"])));
+    Test::like($x->error(), "no answer|refused");
+    my ($none, $err) = Net::SNMP->session(-hostname => "no-such-host.invalid", -version => 3, -username => "x");
+    Test::ok(!defined($none));
+    Test::like($err, "cannot send to 'no-such-host.invalid'");
+}
+
+func mistakes() void {
+    my $m = func (str $why, scalar $f) { Test::throws($f, $why); };
+    $m->("no argument '-hostnme'", func () { Net::SNMP->session(-hostnme => "x"); });
+    $m->("no argument '-nonblocking'", func () { Net::SNMP->session(-nonblocking => 1); });
+    $m->("no -version '4'", func () { Net::SNMP->session(-version => 4); });
+    $m->("-port must be", func () { Net::SNMP->session(-port => 70000); });
+    $m->("no -hostname", func () { Net::SNMP->session(-hostname => "a b"); });
+    $m->("-timeout must be", func () { Net::SNMP->session(-timeout => 0); });
+    $m->("-maxmsgsize must be", func () { Net::SNMP->session(-maxmsgsize => 100); });
+    $m->("only for version 3", func () { Net::SNMP->session(-username => "x"); });
+    $m->("-username must", func () { Net::SNMP->session(-version => 3); });
+    $m->("not for version 3", func () { Net::SNMP->session(-version => 3, -community => "x"); });
+    $m->("needs -authpassword", func () { Net::SNMP->session(-version => 3, -username => "x", -privpassword => "x"); });
+    $m->("not both", func () { Net::SNMP->session(-version => 3, -username => "x", -authpassword => "x", -authkey => "00"); });
+    $m->("no -privprotocol '3des'", func () { Net::SNMP->session(-version => 3, -username => "x", -authpassword => "x", -privpassword => "y", -privprotocol => "3des"); });
+    $m->("has 16 bytes", func () { Net::SNMP->session(-version => 3, -username => "x", -authkey => "0011"); });
+    $m->("hexadecimal", func () { Net::SNMP->session(-version => 3, -username => "x", -authkey => "0x1"); });
+    my $s = Net::SNMP->session();
+    my $t = Net::SNMP->session(-version => 2);
+    $m->("array of OIDs", func () { $s->get_request(-varbindlist => "1.3"); });
+    $m->("array of OIDs", func () { $s->get_request(); });
+    $m->("'sysName.0' is no OID", func () { $s->get_request(-varbindlist => ["sysName.0"]); });
+    $m->("not in version 1", func () { $s->get_bulk_request(-varbindlist => ["1.3"]); });
+    $m->("not in version 1", func () { $s->get_table(-baseoid => "1.3", -maxrepetitions => 5); });
+    $m->("only for version 3", func () { $s->get_table(-baseoid => "1.3", -contextname => "x"); });
+    $m->("OID, type and value", func () { $s->set_request(-varbindlist => ["1.3", 4]); });
+    $m->("one of the constants", func () { $s->set_request(-varbindlist => ["1.3", "INTEGER", 4]); });
+    $m->("no INTEGER", func () { $s->set_request(-varbindlist => ["1.3", INTEGER(), "x"]); });
+    $m->("comes before", func () { $s->get_entries(-columns => ["1.3"], -startindex => 5, -endindex => 4); });
+    $m->("numbers with dots", func () { $s->get_entries(-columns => ["1.3"], -startindex => "x"); });
+    $m->("must be sysUpTime", func () { $t->snmpv2_trap(-varbindlist => ["1.3", INTEGER(), 1]); });
+    $m->("only for version 1", func () { $t->trap(); });
+    $m->("has no '-x'", func () { $t->translate([-x => 1]); });
+    Test::is($t->translate([-all => 0, -null => 1, -timeticks => 1]), 6);
+    Test::ok(!defined($t->get_request(-varbindlist => [map { "1.3.6.1.4.1.99999.1.1.1.1." . $_; } (1 .. 100)])));
+    Test::like($t->error(), "-maxmsgsize is 1472");
+}
+
+func main() int {
+    encoding();
+    functions();
+    security();
+    behaviour();
+    mistakes();
+    return Test::done_testing();
+}

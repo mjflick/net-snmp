@@ -1,0 +1,80 @@
+/*
+ This file is part of net-snmp, a package for the Strada Language.
+ Copyright (c) 2026 Michael J. Flickinger
+
+ This program is free software: you can redistribute it and/or modify
+ it under the terms of the GNU General Public License as published by
+ the Free Software Foundation, version 2.
+
+ This program is distributed in the hope that it will be useful, but
+ WITHOUT ANY WARRANTY; without even the implied warranty of
+ MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the GNU
+ General Public License for more details.
+
+ You should have received a copy of the GNU General Public License
+ along with this program. If not, see <http://www.gnu.org/licenses/>.
+*/
+
+# A server for a test: started on a free port of 127.0.0.1, stopped by its pid.
+package TestServer;
+
+use IO::Socket::IP;
+use File::Temp;
+
+our array @ts_pids = ();
+
+func dir() str { return File::Temp::tempdir("CLEANUP", 1); }
+
+func free_port() int {
+    my scalar $s = IO::Socket::IP->new(Listen => 1, LocalHost => "127.0.0.1", LocalPort => 0);
+    my int $p = $s->sockport();
+    $s->close();
+    return $p;
+}
+
+# The path of a program in PATH or where the system keeps servers, or ""
+func program(str $name) str {
+    foreach my str $d (split(":", (core::getenv("PATH") // "") . ":/usr/sbin:/usr/local/sbin:/usr/libexec")) {
+        if ($d ne "" && core::is_file($d . "/" . $name) && core::access($d . "/" . $name, 1) == 0) { return $d . "/" . $name; }
+    }
+    return "";
+}
+
+# Starts a program; its output goes to a file. The pid.
+func start(scalar $argv, str $log, scalar $env = undef) int {
+    my int $pid = core::fork();
+    if ($pid == 0) {
+        my int $out = core::open_fd($log, "a", 384);
+        core::dup2(core::open_fd("/dev/null", "r"), 0);
+        core::dup2($out, 1);
+        core::dup2($out, 2);
+        if (defined($env)) { foreach my str $k (keys(%{$env})) { core::setenv($k, $env->{$k}); } }
+        core::exec_argv($argv->[0], $argv);
+        core::_exit(127);
+    }
+    push(@ts_pids, $pid);
+    return $pid;
+}
+
+# 1 when something listens on the port within so many seconds
+func wait_port(int $port, int $pid, num $seconds = 20) int {
+    my int $end = core::mono_ms() + int($seconds * 1000);
+    while (core::mono_ms() < $end) {
+        my scalar $s = IO::Socket::IP->new(PeerHost => "127.0.0.1", PeerPort => $port, Timeout => 2);
+        if (defined($s)) { $s->close(); return 1; }
+        if ($pid > 0 && defined(core::waitpid($pid, 1))) { return 0; }
+        core::usleep(50000);
+    }
+    return 0;
+}
+
+func stop(int $pid) void {
+    if (defined(core::waitpid($pid, 1))) { return; }
+    core::kill($pid, 15);
+    for (my int $i = 0; $i < 100; $i++) {
+        if (defined(core::waitpid($pid, 1))) { return; }
+        core::usleep(50000);
+    }
+    core::kill($pid, 9);
+    core::waitpid($pid, 0);
+}

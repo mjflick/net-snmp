@@ -1,0 +1,825 @@
+/*
+ This file is part of net-snmp, a package for the Strada Language.
+ Copyright (c) 2026 Michael J. Flickinger
+
+ This program is free software: you can redistribute it and/or modify
+ it under the terms of the GNU General Public License as published by
+ the Free Software Foundation, version 2.
+
+ This program is distributed in the hope that it will be useful, but
+ WITHOUT ANY WARRANTY; without even the implied warranty of
+ MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the GNU
+ General Public License for more details.
+
+ You should have received a copy of the GNU General Public License
+ along with this program. If not, see <http://www.gnu.org/licenses/>.
+*/
+
+=head1 NAME
+
+Net::SNMP - ask switches, printers, servers and other devices through SNMP
+
+=head1 SYNOPSIS
+
+    use Net::SNMP qw(OCTET_STRING);
+
+    my ($snmp, $error) = Net::SNMP->session(-hostname => "192.0.2.7", -version => "2c", -community => "public");
+    if (!defined($snmp)) { die($error . "\n"); }
+
+    # single values
+    my $r = $snmp->get_request(-varbindlist => ["1.3.6.1.2.1.1.5.0", "1.3.6.1.2.1.1.3.0"]);
+    if (!defined($r)) { die($snmp->error() . "\n"); }
+    say($r->{"1.3.6.1.2.1.1.5.0"} . " is up for " . $r->{"1.3.6.1.2.1.1.3.0"});
+
+    # everything below an OID
+    my $names = $snmp->get_table(-baseoid => "1.3.6.1.2.1.2.2.1.2");
+    if (defined($names)) { foreach my str $oid ($snmp->var_bind_names()) { say($oid . " " . $names->{$oid}); } }
+
+    # some columns of a table: here name and state of the interfaces
+    $r = $snmp->get_entries(-columns => ["1.3.6.1.2.1.2.2.1.2", "1.3.6.1.2.1.2.2.1.8"]);
+
+    $r = $snmp->set_request(-varbindlist => ["1.3.6.1.2.1.1.6.0", OCTET_STRING(), "Room 5"]);
+    $snmp->close();
+
+=head1 DESCRIPTION
+
+A client for SNMPv1, v2c and v3 with the interface of Perl's Net::SNMP. OIDs are numbers with dots; there are no MIB files here, so names like
+C<sysName.0> are not known.
+
+=head2 Errors
+
+What goes wrong with a device (no answer, a wrong password, an OID that is not there) gives undef, and C<error()> says what it was.
+A mistake in the program, such as an unknown argument or a text where a number belongs, is thrown.
+
+With v2c and v3 an OID that is not there is no error: its value is C<noSuchObject> or C<noSuchInstance>, and
+C<var_bind_types()> tells it from a text like that.
+
+=head2 A session
+
+SNMPv3, signed and encrypted:
+
+    use Net::SNMP;
+
+    my ($snmp, $error) = Net::SNMP->session(
+        -hostname => "192.0.2.7", -version => 3, -username => "watcher",
+        -authprotocol => "sha256", -authpassword => "correct horse",
+        -privprotocol => "aes", -privpassword => "battery staple"
+    );
+    if (!defined($snmp)) { die($error . "\n"); }
+
+=over 4
+
+=item Net::SNMP->session(%o)
+
+The object, and in list context the object and an error text. For v3 it asks the device for its engine id here; for v1 and v2c nothing is sent yet.
+
+    -hostname       name or address, IPv4 or IPv6, also with port: "host:1161", "[::1]:1161" (localhost)
+    -port           161
+    -localport      the own port, 0 to 65535
+    -version        1, "2c" or 3; also "snmpv1", "snmpv2c", "snmpv3" (1)
+    -timeout        seconds to wait for an answer, 1 to 60, also parts (5)
+    -retries        how often to ask again, 0 to 20 (1)
+    -maxmsgsize     bytes of the largest message, 484 to 65535 (1472)
+    -translate      see translate()
+    -community      for v1 and v2c (public)
+
+    -username       for v3, 1 to 32 bytes
+    -authpassword   or -authkey: the key for this device in hexadecimal
+    -authprotocol   md5, sha (SHA-1), sha224, sha256, sha384, sha512 (md5)
+    -privpassword   or -privkey
+    -privprotocol   des, aes (also aes128), aes192, aes256 (des)
+
+The names of the arguments may be written without the dash. MD5 and DES are what the standard had in 1998 and Perl's module has as
+defaults: say C<sha256> and C<aes> where the device can. AES with 192 and 256 bits works as in Net-SNMP; some
+devices from Cisco make those keys in another way and do not understand it.
+
+=item close()
+
+=item version(), hostname()
+
+The version is 0 for v1, 1 for v2c, 3 for v3 (C<SNMP_VERSION_1> and so on).
+
+=item timeout([S]), retries([N]), max_msg_size([N])
+
+=item translate([MODE])
+
+How values are given. All of this is on at first: texts with unprintable bytes as "0x0a1b..", TimeTicks as "3 days, 02:01:07.50",
+"NULL", "noSuchObject", "noSuchInstance" and "endOfMibView" in place of an empty text, and counters that a device wrongly sent as negative numbers as what was
+meant. 0 turns all of it off, 1 on; C<[-timeticks =E<gt> 0]> changes one: C<-all>, C<-octetstring>, C<-null>, C<-timeticks>, C<-opaque>,
+C<-nosuchobject>, C<-nosuchinstance>, C<-endofmibview>, C<-unsigned>. The result is a mask of the C<TRANSLATE_> constants.
+
+=back
+
+=head2 Requests
+
+All give a hash reference: OID to value, in the order of the answer. For v3 all take C<-contextname> and C<-contextengineid> (hexadecimal).
+If an OID in the question begins with a dot, all OIDs in the answer do.
+
+=over 4
+
+=item get_request(-varbindlist => \@oids), get_next_request(-varbindlist => \@oids)
+
+=item get_bulk_request(-varbindlist => \@oids, -nonrepeaters => N, -maxrepetitions => N)
+
+v2c and v3. Both numbers are 0 unless given.
+
+=item get_table(-baseoid => OID, -maxrepetitions => N)
+
+All below an OID (a "walk"). With v2c and v3 it asks for many values at once, unless C<-maxrepetitions> is 1. An empty
+table is an error, also when the device does not know the OID.
+
+=item get_entries(-columns => \@oids, -startindex => I, -endindex => I, -maxrepetitions => N)
+
+Some columns of a table, and with the indexes only some rows, both ends included.
+
+=item set_request(-varbindlist => [OID, TYPE, VALUE, ...])
+
+TYPE is one of the constants below. A text is sent as its bytes (UTF-8).
+
+=item inform_request(-varbindlist => [OID, TYPE, VALUE, ...])
+
+Tells a manager something and waits until it says it has it; v2c and v3. Set C<-port> to 162. The first two must be
+sysUpTime.0 (C<1.3.6.1.2.1.1.3.0>, TIMETICKS) and snmpTrapOID.0 (C<1.3.6.1.6.3.1.1.4.1.0>, OBJECT_IDENTIFIER).
+
+=item snmpv2_trap(-varbindlist => [...])
+
+The same without an answer, for v2c only. 1 if it was sent.
+
+=item trap(-enterprise => OID, -agentaddr => IP, -generictrap => N, -specifictrap => N, -timestamp => TICKS, -varbindlist => [...])
+
+The trap of v1. Without values: C<1.3.6.1.4.1>, C<0.0.0.0>, C<ENTERPRISE_SPECIFIC>, 0, and the time this process has been running.
+
+=item var_bind_list(), var_bind_types(), var_bind_names()
+
+The last answer: OID to value, OID to type, and the OIDs in their order.
+
+=item error(), error_status(), error_index()
+
+The text of the last error or "", and the two numbers a device sends with it.
+
+=back
+
+=head2 Functions
+
+=over 4
+
+=item Net::SNMP::oid_base_match(BASE, OID)
+
+1 if OID is BASE or below it.
+
+=item Net::SNMP::oid_lex_cmp(A, B), Net::SNMP::oid_lex_sort(@oids)
+
+The order devices use: 1.10 comes after 1.9.
+
+=item Net::SNMP::ticks_to_time(TICKS), Net::SNMP::snmp_type_ntop(TYPE)
+
+=back
+
+=head2 Constants
+
+Functions, called with parentheses; C<use Net::SNMP qw(INTEGER);> allows C<INTEGER()> in place of C<Net::SNMP::INTEGER()>.
+
+    INTEGER INTEGER32 OCTET_STRING NULL OBJECT_IDENTIFIER IPADDRESS COUNTER COUNTER32 GAUGE GAUGE32 UNSIGNED32
+    TIMETICKS OPAQUE COUNTER64 NOSUCHOBJECT NOSUCHINSTANCE ENDOFMIBVIEW
+    SNMP_VERSION_1 SNMP_VERSION_2C SNMP_VERSION_3 SNMP_PORT SNMP_TRAP_PORT
+    COLD_START WARM_START LINK_DOWN LINK_UP AUTHENTICATION_FAILURE EGP_NEIGHBOR_LOSS ENTERPRISE_SPECIFIC
+    TRANSLATE_NONE TRANSLATE_OCTET_STRING TRANSLATE_NULL TRANSLATE_TIMETICKS TRANSLATE_OPAQUE TRANSLATE_NOSUCHOBJECT
+    TRANSLATE_NOSUCHINSTANCE TRANSLATE_ENDOFMIBVIEW TRANSLATE_UNSIGNED TRANSLATE_ALL
+
+=head1 DIFFERENCES FROM PERL
+
+=over 4
+
+=item * No C<-nonblocking>, C<-callback>, C<-delay> and snmp_dispatcher: one request after the other. For many devices at once
+use threads or L<Parallel::Fork>.
+
+=item * No C<-domain>, C<-localaddr> and C<-debug>: UDP only; IPv6 needs no setting.
+
+=item * Wrong arguments are thrown. Perl gives undef.
+
+=item * SHA-2 and AES with 192 and 256 bits are new; 3DES is not here.
+
+=item * No traps with v3: use inform_request().
+
+=item * An answer must pass for the user, the time and the level of security that were asked for; whatever else arrives is ignored until the time is over, and then named in the error.
+
+=back
+
+=head1 LIMITS
+
+It does not receive traps. SNMPv1 and v2c send the community and all data readable by anyone on the way, and answers can be forged; for anything that matters use v3
+with encryption. Answers are accepted from any address if they carry the number of the request (31 random bits), because devices with
+several addresses answer from another one.
+
+=head1 SEE ALSO
+
+RFC 1157, 3416, 3414, 3826, 7860. L<Net::SNMP::BER>, L<Net::SNMP::USM>, L<Net::SNMP::Crypt>.
+
+=cut
+
+package Net::SNMP;
+
+version "1.0.0";
+
+use Net::SNMP::BER;
+use Net::SNMP::Crypt;
+use Net::SNMP::USM;
+
+func INTEGER() int { return 2; }
+func INTEGER32() int { return 2; }
+func OCTET_STRING() int { return 4; }
+func NULL() int { return 5; }
+func OBJECT_IDENTIFIER() int { return 6; }
+func IPADDRESS() int { return 64; }
+func COUNTER() int { return 65; }
+func COUNTER32() int { return 65; }
+func GAUGE() int { return 66; }
+func GAUGE32() int { return 66; }
+func UNSIGNED32() int { return 66; }
+func TIMETICKS() int { return 67; }
+func OPAQUE() int { return 68; }
+func COUNTER64() int { return 70; }
+func NOSUCHOBJECT() int { return 128; }
+func NOSUCHINSTANCE() int { return 129; }
+func ENDOFMIBVIEW() int { return 130; }
+func SNMP_VERSION_1() int { return 0; }
+func SNMP_VERSION_2C() int { return 1; }
+func SNMP_VERSION_3() int { return 3; }
+func SNMP_PORT() int { return 161; }
+func SNMP_TRAP_PORT() int { return 162; }
+func COLD_START() int { return 0; }
+func WARM_START() int { return 1; }
+func LINK_DOWN() int { return 2; }
+func LINK_UP() int { return 3; }
+func AUTHENTICATION_FAILURE() int { return 4; }
+func EGP_NEIGHBOR_LOSS() int { return 5; }
+func ENTERPRISE_SPECIFIC() int { return 6; }
+func TRANSLATE_NONE() int { return 0; }
+func TRANSLATE_OCTET_STRING() int { return 1; }
+func TRANSLATE_NULL() int { return 2; }
+func TRANSLATE_TIMETICKS() int { return 4; }
+func TRANSLATE_OPAQUE() int { return 8; }
+func TRANSLATE_NOSUCHOBJECT() int { return 16; }
+func TRANSLATE_NOSUCHINSTANCE() int { return 32; }
+func TRANSLATE_ENDOFMIBVIEW() int { return 64; }
+func TRANSLATE_UNSIGNED() int { return 128; }
+func TRANSLATE_ALL() int { return 255; }
+
+private func wrong(str $why) void { throw "Net::SNMP: " . $why; }
+
+# {name => value} without the dashes
+private func arguments(str $what, scalar $o, array @known) scalar {
+    my hash %ok = map { $_ => 1; } @known;
+    my hash %r = ();
+    foreach my str $k (keys(%{$o})) {
+        my str $n = lc($k);
+        $n =~ s/^-//;
+        if (!exists($ok{$n})) { wrong($what . " has no argument '" . $k . "'"); }
+        $r{$n} = $o->{$k};
+    }
+    return \%r;
+}
+
+private func whole(scalar $v, str $what, int $min, int $max) int {
+    my str $t = defined($v) ? "" . $v : "undef";
+    if ($t !~ /^\d{1,10}$/ || int($t) < $min || int($t) > $max) { wrong($what . " must be a whole number from " . $min . " to " . $max . ", not '" . $t . "'"); }
+    return int($t);
+}
+
+private func hex_bytes(scalar $v, str $what) str {
+    my str $t = "" . ($v // "");
+    $t =~ s/^0x//i;
+    if ($t !~ /^(?:[0-9a-fA-F]{2})+$/) { wrong($what . " must be hexadecimal digits, two for each byte"); }
+    return core::pack("H*", $t);
+}
+
+private func usm_for(scalar $a) scalar {
+    my str $user = "" . ($a->{"username"} // "");
+    if (core::byte_length($user) < 1 || core::byte_length($user) > 32) { wrong("-username must have 1 to 32 bytes"); }
+    my hash %o = ("user" => $user);
+    foreach my str $k ("auth", "priv") {
+        my int $given = 0;
+        foreach my str $w ("password", "key") {
+            if (!defined($a->{$k . $w})) { next; }
+            $given++;
+            $o{$k . "_" . $w} = $w eq "key" ? hex_bytes($a->{$k . $w}, "-" . $k . "key") : "" . $a->{$k . $w};
+            if ($o{$k . "_" . $w} eq "") { wrong("-" . $k . $w . " is empty"); }
+        }
+        if ($given > 1) { wrong("give -" . $k . "password or -" . $k . "key, not both"); }
+        if (!$given) {
+            if (defined($a->{$k . "protocol"})) { wrong("-" . $k . "protocol needs -" . $k . "password or -" . $k . "key"); }
+            next;
+        }
+        my str $p = lc("" . ($a->{$k . "protocol"} // ($k eq "auth" ? "md5" : "des")));
+        $p =~ s/^sha-/sha/;
+        $p =~ s/^aes-/aes/;
+        if ($p eq "sha1") { $p = "sha"; }
+        if ($p eq "aes") { $p = "aes128"; }
+        if ($p !~ ($k eq "auth" ? /^(?:md5|sha|sha224|sha256|sha384|sha512)$/ : /^(?:des|aes128|aes192|aes256)$/)) { wrong("no -" . $k . "protocol '" . $p . "'"); }
+        $o{$k} = $p;
+    }
+    if (defined($o{"priv"}) && !defined($o{"auth"})) { wrong("encryption needs -authpassword or -authkey too"); }
+    return Net::SNMP::USM->new(\%o);
+}
+
+func session(str $class, hash %o) dynamic {
+    my $a = arguments("session", \%o, "hostname", "port", "localport", "version", "timeout", "retries", "maxmsgsize", "translate", "community",
+        "username", "authkey", "authpassword", "authprotocol", "privkey", "privpassword", "privprotocol");
+    my hash %s = ("error" => "", "status" => 0, "index" => 0, "mask" => 255, "names" => [], "list" => undef, "types" => undef, "community" => "" . ($a->{"community"} // "public"));
+    my str $v = lc("" . ($a->{"version"} // "1"));
+    if ($v !~ /^(?:snmp)?v?(1|2c?|3)$/) { wrong("no -version '" . $v . "' (1, 2c, 3)"); }
+    $s{"version"} = $1 eq "1" ? 0 : ($1 eq "3" ? 3 : 1);
+    my str $host = "" . ($a->{"hostname"} // "localhost");
+    my scalar $port = $a->{"port"};
+    if ($host =~ /^\[([^\]]*)\](?::(\d+))?$/ || $host =~ /^([^:]*):(\d+)$/) {
+        $host = "" . $1;
+        if (defined($2)) { $port = $2; }
+    }
+    if ($host eq "" || $host =~ /[\s\0\/\[\]]/) { wrong("no -hostname '" . $host . "'"); }
+    $s{"host"} = $host;
+    $s{"port"} = whole($port // 161, "-port", 1, 65535);
+    my $self = bless(\%s, $class);
+    $self->timeout($a->{"timeout"} // 5);
+    $self->retries($a->{"retries"} // 1);
+    $self->max_msg_size($a->{"maxmsgsize"} // 1472);
+    if (defined($a->{"translate"})) { $self->translate($a->{"translate"}); }
+    if ($s{"version"} == 3) {
+        if (defined($a->{"community"})) { wrong("-community is not for version 3"); }
+        $s{"usm"} = usm_for($a);
+    } else {
+        foreach my str $k ("username", "authkey", "authpassword", "authprotocol", "privkey", "privpassword", "privprotocol") { if (defined($a->{$k})) { wrong("-" . $k . " is only for version 3"); } }
+    }
+    my $sock = core::udp_socket();
+    if (!defined($sock)) { return failed_session("no socket: " . core::strerror(core::errno())); }
+    if (defined($a->{"localport"}) && core::udp_bind($sock, whole($a->{"localport"}, "-localport", 0, 65535)) != 0) { return failed_session("port " . $a->{"localport"} . " is not free: " . core::strerror(core::errno())); }
+    $self->{"sock"} = $sock;
+    if ($s{"version"} == 3 && !discover($self)) { return failed_session($self->{"error"}); }
+    return core::wantarray() ? ($self, "") : $self;
+}
+
+private func failed_session(str $why) dynamic { return core::wantarray() ? (undef, $why) : undef; }
+
+func close(scalar $self) void {
+    $self->{"error"} = "";
+    if (defined($self->{"sock"})) { core::close($self->{"sock"}); $self->{"sock"} = undef; }
+}
+
+func version(scalar $self) int { return $self->{"version"}; }
+func hostname(scalar $self) str { return $self->{"host"}; }
+func error(scalar $self) str { return $self->{"error"}; }
+func error_status(scalar $self) int { return $self->{"status"}; }
+func error_index(scalar $self) int { return $self->{"index"}; }
+func var_bind_list(scalar $self) scalar { return $self->{"list"}; }
+func var_bind_types(scalar $self) scalar { return $self->{"types"}; }
+func var_bind_names(scalar $self) array { return @{$self->{"names"}}; }
+
+func timeout(scalar $self, scalar $v = undef) num {
+    if (defined($v)) {
+        if ("" . $v !~ /^\d+(?:\.\d+)?$/ || $v < 1 || $v > 60) { wrong("-timeout must be 1 to 60 seconds, not '" . $v . "'"); }
+        $self->{"timeout"} = $v + 0;
+    }
+    return $self->{"timeout"};
+}
+
+func retries(scalar $self, scalar $v = undef) int {
+    if (defined($v)) { $self->{"retries"} = whole($v, "-retries", 0, 20); }
+    return $self->{"retries"};
+}
+
+func max_msg_size(scalar $self, scalar $v = undef) int {
+    if (defined($v)) { $self->{"max"} = whole($v, "-maxmsgsize", 484, 65535); }
+    return $self->{"max"};
+}
+
+func translate(scalar $self, scalar $mode = undef) int {
+    if (ref($mode) eq "ARRAY") {
+        my hash %bit = ("all" => 255, "octetstring" => 1, "null" => 2, "timeticks" => 4, "opaque" => 8, "nosuchobject" => 16, "nosuchinstance" => 32, "endofmibview" => 64, "unsigned" => 128);
+        if (scalar(@{$mode}) % 2) { wrong("translate needs pairs"); }
+        for (my int $i = 0; $i < scalar(@{$mode}); $i += 2) {
+            my str $k = lc("" . $mode->[$i]);
+            $k =~ s/^-//;
+            if (!exists($bit{$k})) { wrong("translate has no '" . $mode->[$i] . "'"); }
+            $self->{"mask"} = $mode->[$i + 1] ? $self->{"mask"} | $bit{$k} : $self->{"mask"} & (255 - $bit{$k});
+        }
+    } elsif (defined($mode)) { $self->{"mask"} = $mode ? 255 : 0; }
+    return $self->{"mask"};
+}
+
+# ---- one question and its answer ----
+
+private func fail(scalar $self, str $why) scalar {
+    $self->{"error"} = $why;
+    return undef;
+}
+
+private func start(scalar $self) void {
+    $self->{"error"} = "";
+    $self->{"status"} = 0;
+    $self->{"index"} = 0;
+    $self->{"list"} = undef;
+    $self->{"types"} = undef;
+    $self->{"names"} = [];
+}
+
+private func random_id() int {
+    my array @r = core::unpack("N", core::random_bytes(4));
+    return ($r[0] & 2147483647) || 1;
+}
+
+private func pack_message(scalar $self, scalar $q, int $id) str {
+    if ($self->{"version"} != 3) {
+        return Net::SNMP::BER::sequence(Net::SNMP::BER::integer($self->{"version"}), Net::SNMP::BER::octets($self->{"community"}), $q->{"pdu"});
+    }
+    my $u = $self->{"usm"};
+    my str $scoped = Net::SNMP::BER::sequence(Net::SNMP::BER::octets($q->{"engine"} // $u->engine()), Net::SNMP::BER::octets($q->{"context"} // ""), $q->{"pdu"});
+    return $u->wrap($id, $scoped, 65535);
+}
+
+# {type, id, status, index, binds => [[oid, type, value], ...]}
+private func read_pdu(scalar $self, scalar $r) scalar {
+    my int $type = Net::SNMP::BER::next_tag($r);
+    if ($type != 162 && $type != 168) { wrong("bad message: no answer, but a message of type " . $type); }
+    my $p = Net::SNMP::BER::read_element($r, $type);
+    my int $id = Net::SNMP::BER::read_int($p);
+    my int $status = Net::SNMP::BER::read_int($p);
+    my int $index = Net::SNMP::BER::read_int($p);
+    my $l = Net::SNMP::BER::read_element($p, 48);
+    my array @binds = ();
+    while (!Net::SNMP::BER::at_end($l)) {
+        my $b = Net::SNMP::BER::read_element($l, 48);
+        my str $oid = Net::SNMP::BER::read_oid($b);
+        my $v = Net::SNMP::BER::read_value($b, $self->{"mask"} & 128 ? 1 : 0);
+        push(@binds, [$oid, $v->[0], $v->[1]]);
+    }
+    return { type => $type, id => $id, status => $status, index => $index, binds => \@binds };
+}
+
+# what came in, or undef if it is not for this question
+private func read_answer(scalar $self, str $bytes, scalar $q, scalar $sent) scalar {
+    if ($self->{"version"} != 3) {
+        my $m = Net::SNMP::BER::read_element(Net::SNMP::BER::reader($bytes), 48);
+        my int $v = Net::SNMP::BER::read_int($m);
+        if ($v != $self->{"version"}) { wrong("bad message: it has version " . $v); }
+        if (Net::SNMP::BER::read_octets($m) ne $self->{"community"}) { wrong("bad message: another community"); }
+        my $p = read_pdu($self, $m);
+        return $p->{"id"} == $q->{"id"} && $p->{"type"} == 162 ? $p : undef;
+    }
+    my $u = $self->{"usm"};
+    my $m = $u->unwrap($bytes);
+    if (!exists($sent->{$m->{"id"}})) { return undef; }
+    my $s = Net::SNMP::BER::read_element($m->{"scoped"}, 48);
+    Net::SNMP::BER::read_octets($s);
+    my str $context = Net::SNMP::BER::read_octets($s);
+    my $p = read_pdu($self, $s);
+    $p->{"level"} = $m->{"level"};
+    $p->{"message"} = $m;
+    if ($p->{"type"} == 168) { return $p; }
+    if ($m->{"level"} != $u->level()) { wrong("bad message: not signed or not encrypted"); }
+    if ($context ne ($q->{"context"} // "")) { wrong("bad message: another context"); }
+    return $p->{"id"} == $q->{"id"} ? $p : undef;
+}
+
+private func report_text(scalar $self, scalar $p) str {
+    my array @b = @{$p->{"binds"}};
+    my str $oid = scalar(@b) ? $b[0]->[0] : "";
+    my str $user = $self->{"usm"}->{"user"};
+    if ($oid !~ /^1\.3\.6\.1\.6\.3\.15\.1\.1\.([1-6])\.0$/) { return "the device sent a report: " . ($oid eq "" ? "empty" : $oid); }
+    my array @t = ("", "usmStatsUnsupportedSecLevels: the device does not allow this level of security for '" . $user . "'",
+        "usmStatsNotInTimeWindows: the clock of the device does not fit", "usmStatsUnknownUserNames: the device knows no user '" . $user . "'",
+        "usmStatsUnknownEngineIDs: the engine id has changed", "usmStatsWrongDigests: wrong -authpassword, -authkey or -authprotocol",
+        "usmStatsDecryptionErrors: wrong -privpassword, -privkey or -privprotocol");
+    return $t[int($1)];
+}
+
+# sends the question until there is an answer; undef and an error otherwise
+private func ask(scalar $self, scalar $q) scalar {
+    my hash %sent = ();
+    my str $odd = "";
+    my int $clock = 0;
+    my int $tries = 0;
+    while ($tries <= $self->{"retries"}) {
+        my int $id = random_id();
+        $sent{$id} = 1;
+        my str $msg = pack_message($self, $q, $id);
+        if (core::byte_length($msg) > $self->{"max"}) { return fail($self, "the message has " . core::byte_length($msg) . " bytes, -maxmsgsize is " . $self->{"max"}); }
+        $tries++;
+        if (core::udp_sendto($self->{"sock"}, $msg, $self->{"host"}, $self->{"port"}) != core::byte_length($msg)) { return fail($self, "cannot send to '" . $self->{"host"} . "': " . (core::errno() ? core::strerror(core::errno()) : "no such host")); }
+        if ($q->{"silent"}) { return { binds => [] }; }
+        my int $until = core::mono_ms() + int($self->{"timeout"} * 1000);
+        while (1) {
+            my int $left = $until - core::mono_ms();
+            if ($left <= 0) { last; }
+            my hash %fd = ("fd" => core::socket_fd($self->{"sock"}), "events" => 1);
+            if (core::poll([\%fd], $left) <= 0) { next; }
+            my $got = core::udp_recvfrom($self->{"sock"}, 65535);
+            if (!defined($got) || !defined($got->{"data"})) { next; }
+            my $p = undef;
+            try { $p = read_answer($self, $got->{"data"}, $q, \%sent); }
+            catch ($e) { $odd = "" . $e; $odd =~ s/^Net::SNMP: //; }
+            if (!defined($p)) { next; }
+            if ($p->{"type"} == 168 && !$q->{"discover"}) {
+                my array @b = @{$p->{"binds"}};
+                # the clock was only guessed so far; this one is signed
+                if (!$clock && $p->{"level"} && scalar(@b) && $b[0]->[0] eq "1.3.6.1.6.3.15.1.1.2.0") { $clock = 1; $tries--; last; }
+                return fail($self, report_text($self, $p));
+            }
+            return $p;
+        }
+    }
+    return fail($self, "no answer from '" . $self->{"host"} . "'" . ($odd ne "" ? " (" . $odd . ")" : ""));
+}
+
+private func discover(scalar $self) int {
+    my int $id = random_id();
+    my $p = ask($self, { discover => 1, id => $id, pdu => pdu_bytes(160, $id, 0, 0, "") });
+    if (!defined($p)) { return 0; }
+    my $m = $p->{"message"};
+    try { $self->{"usm"}->learn($m->{"engine"}, $m->{"boots"}, $m->{"time"}); }
+    catch ($e) { $self->{"error"} = "" . $e; return 0; }
+    return 1;
+}
+
+private func pdu_bytes(int $type, int $id, int $a, int $b, str $binds) str {
+    return Net::SNMP::BER::element($type, Net::SNMP::BER::integer($id) . Net::SNMP::BER::integer($a) . Net::SNMP::BER::integer($b) . Net::SNMP::BER::element(48, $binds));
+}
+
+private func shown(scalar $self, int $type, scalar $v) scalar {
+    my int $mask = $self->{"mask"};
+    if (($type == 4 && $mask & 1) || ($type == 68 && $mask & 8)) {
+        if ($v !~ /[\x01-\x06\x0e-\x1f\x7f-\xff]|\r(?![\n\0])/) { return $v; }
+        my array @h = core::unpack("H*", $v);
+        return "0x" . $h[0];
+    }
+    if ($type == 67 && $mask & 4) { return ticks_to_time($v); }
+    if ($type == 5 && $mask & 2) { return "NULL"; }
+    if ($type == 128 && $mask & 16) { return "noSuchObject"; }
+    if ($type == 129 && $mask & 32) { return "noSuchInstance"; }
+    if ($type == 130 && $mask & 64) { return "endOfMibView"; }
+    return $v;
+}
+
+private func keep(scalar $self, array @binds) scalar {
+    my hash %list = ();
+    my hash %types = ();
+    my str $dot = $self->{"dot"} ? "." : "";
+    foreach my $b (@binds) {
+        my str $n = $dot . $b->[0];
+        $list{$n} = shown($self, $b->[1], $b->[2]);
+        $types{$n} = $b->[1];
+    }
+    my array @names = map { $dot . $_->[0]; } @binds;
+    $self->{"names"} = \@names;
+    $self->{"types"} = \%types;
+    $self->{"list"} = \%list;
+    return $self->{"list"};
+}
+
+private func status_text(int $s) str {
+    my array @t = ("noError", "tooBig", "noSuchName", "badValue", "readOnly", "genError", "noAccess", "wrongType", "wrongLength", "wrongEncoding", "wrongValue",
+        "noCreation", "inconsistentValue", "resourceUnavailable", "commitFailed", "undoFailed", "authorizationError", "notWritable", "inconsistentName");
+    return ($s > 0 && $s < scalar(@t) ? $t[$s] : "??") . "(" . $s . ")";
+}
+
+# the raw values, or undef
+private func request(scalar $self, int $type, scalar $a, int $x, int $y, str $binds) scalar {
+    if (!defined($self->{"sock"})) { wrong("the session is closed"); }
+    my int $id = random_id();
+    my hash %q = ("id" => $id, "pdu" => pdu_bytes($type, $id, $x, $y, $binds), "silent" => $type == 167 ? 1 : 0);
+    if (defined($a->{"contextname"}) || defined($a->{"contextengineid"})) {
+        if ($self->{"version"} != 3) { wrong("-contextname and -contextengineid are only for version 3"); }
+        $q{"context"} = "" . ($a->{"contextname"} // "");
+        if (defined($a->{"contextengineid"})) { $q{"engine"} = hex_bytes($a->{"contextengineid"}, "-contextengineid"); }
+    }
+    my $p = ask($self, \%q);
+    if (!defined($p)) { return undef; }
+    if ($p->{"status"}) {
+        $self->{"status"} = $p->{"status"};
+        $self->{"index"} = $p->{"index"};
+        return fail($self, "the device says " . status_text($p->{"status"}) . " for value " . $p->{"index"});
+    }
+    return $p->{"binds"};
+}
+
+private func oid_bind(str $oid) str { return Net::SNMP::BER::sequence(Net::SNMP::BER::oid($oid), Net::SNMP::BER::value(5, "")); }
+
+private func oid_list(scalar $self, scalar $l, str $what) str {
+    if (ref($l) ne "ARRAY" || !scalar(@{$l})) { wrong($what . " must be a reference to an array of OIDs"); }
+    my str $b = "";
+    $self->{"dot"} = 0;
+    foreach my $o (@{$l}) {
+        my str $t = "" . ($o // "");
+        if ($t =~ /^\./) { $self->{"dot"} = 1; }
+        $b .= oid_bind($t);
+    }
+    return $b;
+}
+
+private func value_list(scalar $self, scalar $l, int $empty) str {
+    if (!defined($l) && $empty) { return ""; }
+    if (ref($l) ne "ARRAY" || scalar(@{$l}) % 3 || (!scalar(@{$l}) && !$empty)) { wrong("-varbindlist must be a reference to an array of OID, type and value"); }
+    my str $b = "";
+    $self->{"dot"} = 0;
+    for (my int $i = 0; $i < scalar(@{$l}); $i += 3) {
+        my str $t = "" . ($l->[$i] // "");
+        if ($t =~ /^\./) { $self->{"dot"} = 1; }
+        if ("" . ($l->[$i + 1] // "") !~ /^\d+$/) { wrong("the type of " . $t . " must be one of the constants, not '" . ($l->[$i + 1] // "undef") . "'"); }
+        $b .= Net::SNMP::BER::sequence(Net::SNMP::BER::oid($t), Net::SNMP::BER::value(int($l->[$i + 1]), $l->[$i + 2]));
+    }
+    return $b;
+}
+
+private func finish_request(scalar $self, scalar $binds) scalar { return defined($binds) ? keep($self, @{$binds}) : undef; }
+
+func get_request(scalar $self, hash %o) scalar {
+    my $a = arguments("get_request", \%o, "varbindlist", "contextname", "contextengineid");
+    start($self);
+    return finish_request($self, request($self, 160, $a, 0, 0, oid_list($self, $a->{"varbindlist"}, "-varbindlist")));
+}
+
+func get_next_request(scalar $self, hash %o) scalar {
+    my $a = arguments("get_next_request", \%o, "varbindlist", "contextname", "contextengineid");
+    start($self);
+    return finish_request($self, request($self, 161, $a, 0, 0, oid_list($self, $a->{"varbindlist"}, "-varbindlist")));
+}
+
+private func need_v2(scalar $self, str $what) void { if ($self->{"version"} == 0) { wrong($what . " is not in version 1"); } }
+
+func get_bulk_request(scalar $self, hash %o) scalar {
+    my $a = arguments("get_bulk_request", \%o, "varbindlist", "nonrepeaters", "maxrepetitions", "contextname", "contextengineid");
+    need_v2($self, "get_bulk_request");
+    start($self);
+    my str $b = oid_list($self, $a->{"varbindlist"}, "-varbindlist");
+    my int $n = whole($a->{"nonrepeaters"} // 0, "-nonrepeaters", 0, scalar(@{$a->{"varbindlist"}}));
+    return finish_request($self, request($self, 165, $a, $n, whole($a->{"maxrepetitions"} // 0, "-maxrepetitions", 0, 65535), $b));
+}
+
+func set_request(scalar $self, hash %o) scalar {
+    my $a = arguments("set_request", \%o, "varbindlist", "contextname", "contextengineid");
+    start($self);
+    return finish_request($self, request($self, 163, $a, 0, 0, value_list($self, $a->{"varbindlist"}, 0)));
+}
+
+private func notice(scalar $self, str $what, scalar $a) str {
+    need_v2($self, $what);
+    my $l = $a->{"varbindlist"};
+    my str $b = value_list($self, $l, 0);
+    if (scalar(@{$l}) < 6 || $l->[0] !~ /^\.?1\.3\.6\.1\.2\.1\.1\.3\.0$/ || $l->[1] != 67 || $l->[3] !~ /^\.?1\.3\.6\.1\.6\.3\.1\.1\.4\.1\.0$/ || $l->[4] != 6) {
+        wrong($what . ": the first two values must be sysUpTime.0 (TIMETICKS) and snmpTrapOID.0 (OBJECT_IDENTIFIER)");
+    }
+    return $b;
+}
+
+func inform_request(scalar $self, hash %o) scalar {
+    my $a = arguments("inform_request", \%o, "varbindlist", "contextname", "contextengineid");
+    start($self);
+    return finish_request($self, request($self, 166, $a, 0, 0, notice($self, "inform_request", $a)));
+}
+
+func snmpv2_trap(scalar $self, hash %o) scalar {
+    my $a = arguments("snmpv2_trap", \%o, "varbindlist");
+    start($self);
+    if ($self->{"version"} == 3) { wrong("snmpv2_trap does not work with version 3, use inform_request"); }
+    return defined(request($self, 167, $a, 0, 0, notice($self, "snmpv2_trap", $a))) ? 1 : undef;
+}
+
+func trap(scalar $self, hash %o) scalar {
+    my $a = arguments("trap", \%o, "enterprise", "agentaddr", "generictrap", "specifictrap", "timestamp", "varbindlist");
+    if ($self->{"version"} != 0) { wrong("trap is only for version 1"); }
+    if (!defined($self->{"sock"})) { wrong("the session is closed"); }
+    start($self);
+    my str $b = Net::SNMP::BER::oid("" . ($a->{"enterprise"} // "1.3.6.1.4.1")) . Net::SNMP::BER::value(64, $a->{"agentaddr"} // "0.0.0.0")
+        . Net::SNMP::BER::integer(whole($a->{"generictrap"} // 6, "-generictrap", 0, 6)) . Net::SNMP::BER::integer(whole($a->{"specifictrap"} // 0, "-specifictrap", 0, 2147483647))
+        . Net::SNMP::BER::value(67, $a->{"timestamp"} // int(core::mono_ms() / 10) % 4294967296) . Net::SNMP::BER::element(48, value_list($self, $a->{"varbindlist"}, 1));
+    return defined(ask($self, { silent => 1, id => 1, pdu => Net::SNMP::BER::element(164, $b) })) ? 1 : undef;
+}
+
+# ---- tables ----
+
+private func repetitions(scalar $self, scalar $given, int $columns) int {
+    if ($self->{"version"} == 0) {
+        if (defined($given)) { wrong("-maxrepetitions is not in version 1"); }
+        return 0;
+    }
+    my int $n = defined($given) ? whole($given, "-maxrepetitions", 0, 65535) : int($self->{"max"} * 0.017 / $columns) + ($columns > 1 ? 1 : 0);
+    return $n > 1 ? $n : (defined($given) ? 0 : 2);
+}
+
+# Follows several columns at once, each at its own pace, until each has left its part of the tree
+private func walk_columns(scalar $self, scalar $a, scalar $bases, scalar $at, scalar $first, scalar $end) scalar {
+    my array @open = (0 .. scalar(@{$bases}) - 1);
+    my array @found = map { []; } @{$bases};
+    while (scalar(@open)) {
+        my int $n = repetitions($self, $a->{"maxrepetitions"}, scalar(@open));
+        my str $q = join("", map { oid_bind($at->[$_]); } @open);
+        my $r = request($self, $n ? 165 : 161, $a, 0, $n, $q);
+        if (!defined($r)) {
+            if ($self->{"status"} != 2 || $self->{"version"} != 0) { return undef; }
+            # version 1 says noSuchName at the end of the tree: leave that column out and go on
+            my int $i = $self->{"index"};
+            if ($i < 1 || $i > scalar(@open)) { return undef; }
+            splice(@open, $i - 1, 1);
+            start($self);
+            next;
+        }
+        if (scalar(@{$r}) < scalar(@open)) { return fail($self, "the device sent fewer values than were asked for"); }
+        my hash %done = ();
+        for (my int $i = 0; $i < scalar(@{$r}); $i++) {
+            my int $c = $open[$i % scalar(@open)];
+            if ($done{$c}) { next; }
+            my $b = $r->[$i];
+            my str $base = $bases->[$c];
+            if ($b->[1] == 130 || !below($base, $b->[0])) { $done{$c} = 1; next; }
+            if (oid_lex_cmp($b->[0], $at->[$c]) <= 0) { return fail($self, "the device goes in circles: " . $b->[0] . " came after " . $at->[$c]); }
+            $at->[$c] = $b->[0];
+            my str $index = substr($b->[0], length($base) + 1);
+            if (defined($end) && oid_lex_cmp($index, $end) > 0) { $done{$c} = 1; next; }
+            if (defined($first) && oid_lex_cmp($index, $first) < 0) { next; }
+            push(@{$found[$c]}, $b);
+        }
+        @open = grep { !$done{$_}; } @open;
+    }
+    return \@found;
+}
+
+private func below(str $base, str $oid) int { return index($oid, $base . ".") == 0 ? 1 : 0; }
+
+private func clean_oid(scalar $o, str $what) str {
+    my str $t = "" . ($o // "");
+    my $n = Net::SNMP::BER::oid_numbers($t);
+    if (!ref($n)) { wrong($what . ": " . $n); }
+    return join(".", map { "" . int($_); } @{$n});
+}
+
+func get_table(scalar $self, hash %o) scalar {
+    my $a = arguments("get_table", \%o, "baseoid", "maxrepetitions", "contextname", "contextengineid");
+    start($self);
+    my str $base = clean_oid($a->{"baseoid"}, "-baseoid");
+    $self->{"dot"} = $a->{"baseoid"} =~ /^\./ ? 1 : 0;
+    my $f = walk_columns($self, $a, [$base], [$base], undef, undef);
+    if (!defined($f)) { return undef; }
+    if (!scalar(@{$f->[0]})) { return fail($self, "there is nothing below " . $base); }
+    return keep($self, @{$f->[0]});
+}
+
+func get_entries(scalar $self, hash %o) scalar {
+    my $a = arguments("get_entries", \%o, "columns", "startindex", "endindex", "maxrepetitions", "contextname", "contextengineid");
+    start($self);
+    oid_list($self, $a->{"columns"}, "-columns");
+    my array @bases = map { clean_oid($_, "-columns"); } @{$a->{"columns"}};
+    my str $first = "";
+    my array @at = @bases;
+    foreach my str $k ("startindex", "endindex") { if (defined($a->{$k}) && "" . $a->{$k} !~ /^\d{1,10}(?:\.\d{1,10})*$/) { wrong("-" . $k . " must be numbers with dots, not '" . $a->{$k} . "'"); } }
+    if (defined($a->{"startindex"})) {
+        # what comes just before it, since devices give what comes after
+        my array @n = split("\\.", "" . $a->{"startindex"});
+        my int $l = int(pop(@n));
+        if ($l > 0) { push(@n, $l - 1); }
+        if (scalar(@n)) { $first = "." . join(".", @n); }
+        @at = map { $_ . $first; } @bases;
+        if (defined($a->{"endindex"}) && oid_lex_cmp($a->{"startindex"}, $a->{"endindex"}) > 0) { wrong("-endindex comes before -startindex"); }
+    }
+    my $f = walk_columns($self, $a, \@bases, \@at, $a->{"startindex"}, $a->{"endindex"});
+    if (!defined($f)) { return undef; }
+    my array @all = map { @{$_}; } @{$f};
+    if (!scalar(@all)) { return fail($self, "there are no such entries"); }
+    return keep($self, @all);
+}
+
+# ---- functions ----
+
+func oid_base_match(str $base, str $oid) int {
+    my str $b = $base =~ /^\./ ? substr($base, 1) : $base;
+    my str $o = $oid =~ /^\./ ? substr($oid, 1) : $oid;
+    if ($b eq "" || $o eq "") { return 0; }
+    return $b eq $o || below($b, $o) ? 1 : 0;
+}
+
+func oid_lex_cmp(str $a, str $b) int {
+    my array @x = split("\\.", $a =~ /^\./ ? substr($a, 1) : $a);
+    my array @y = split("\\.", $b =~ /^\./ ? substr($b, 1) : $b);
+    for (my int $i = 0; $i < scalar(@x) && $i < scalar(@y); $i++) {
+        my int $c = int($x[$i]) <=> int($y[$i]);
+        if ($c) { return $c; }
+    }
+    return scalar(@x) <=> scalar(@y);
+}
+
+func oid_lex_sort(array @oids) array { return sort { oid_lex_cmp($a, $b); } @oids; }
+
+func snmp_type_ntop(int $type) str {
+    my hash %n = (2 => "INTEGER", 4 => "OCTET STRING", 5 => "NULL", 6 => "OBJECT IDENTIFIER", 48 => "SEQUENCE", 64 => "IpAddress", 65 => "Counter", 66 => "Gauge", 67 => "TimeTicks",
+        68 => "Opaque", 70 => "Counter64", 128 => "noSuchObject", 129 => "noSuchInstance", 130 => "endOfMibView");
+    return exists($n{$type}) ? $n{$type} : sprintf("?? [0x%02x]", $type);
+}
+
+func ticks_to_time(scalar $ticks) str {
+    my int $t = int($ticks // 0);
+    my int $days = int($t / 8640000);
+    my int $hours = int($t % 8640000 / 360000);
+    my int $minutes = int($t % 360000 / 6000);
+    my str $s = sprintf("%05.2f", ($t % 6000) / 100);
+    if ($days) { return sprintf("%d day%s, %02d:%02d:%s", $days, $days == 1 ? "" : "s", $hours, $minutes, $s); }
+    if ($hours) { return sprintf("%d hour%s, %02d:%s", $hours, $hours == 1 ? "" : "s", $minutes, $s); }
+    if ($minutes) { return sprintf("%d minute%s, %s", $minutes, $minutes == 1 ? "" : "s", $s); }
+    return sprintf("%.2f second%s", ($t % 6000) / 100, $t == 100 ? "" : "s");
+}

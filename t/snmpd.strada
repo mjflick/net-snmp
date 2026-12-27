@@ -1,0 +1,197 @@
+/*
+ This file is part of net-snmp, a package for the Strada Language.
+ Copyright (c) 2026 Michael J. Flickinger
+
+ This program is free software: you can redistribute it and/or modify
+ it under the terms of the GNU General Public License as published by
+ the Free Software Foundation, version 2.
+
+ This program is distributed in the hope that it will be useful, but
+ WITHOUT ANY WARRANTY; without even the implied warranty of
+ MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the GNU
+ General Public License for more details.
+
+ You should have received a copy of the GNU General Public License
+ along with this program. If not, see <http://www.gnu.org/licenses/>.
+*/
+
+# Against Net-SNMP's snmpd and snmptrapd; skipped where they are not installed
+use lib "t/lib";
+use TestServer;
+use Net::SNMP qw(INTEGER OCTET_STRING OBJECT_IDENTIFIER IPADDRESS COUNTER32 GAUGE32 TIMETICKS COUNTER64);
+use Test;
+
+our str $dir = "";
+our int $port = 0;
+
+func open_session(hash %o) scalar {
+    my ($s, $e) = Net::SNMP->session(-hostname => "127.0.0.1", -port => $port, -timeout => 2, %o);
+    if (!defined($s)) { Test::diag($e); }
+    return $s;
+}
+
+func requests() void {
+    foreach my $v (1, "2c", 3) {
+        my hash %who = $v eq "3" ? (-username => "none") : (-community => "secret");
+        my $s = open_session(-version => $v, %who);
+        my $r = $s->get_request(-varbindlist => ["1.3.6.1.2.1.1.5.0", "1.3.6.1.2.1.1.4.0"]);
+        Test::is(join("|", values(%{$r})), "box|me \"x\"", "get, version " . $v);
+        Test::is(join(" ", $s->var_bind_names()), "1.3.6.1.2.1.1.5.0 1.3.6.1.2.1.1.4.0");
+        Test::is($s->var_bind_types()->{"1.3.6.1.2.1.1.5.0"}, OCTET_STRING());
+        $r = $s->get_next_request(-varbindlist => [".1.3.6.1.2.1.1.4"]);
+        Test::is(join("", keys(%{$r})), ".1.3.6.1.2.1.1.4.0", "getnext, with a dot");
+        $r = $s->get_table(-baseoid => "1.3.6.1.2.1.1");
+        Test::ok(scalar(keys(%{$r})) > 25, "table");
+        my array @sorted = Net::SNMP::oid_lex_sort(keys(%{$r}));
+        Test::is(join(" ", $s->var_bind_names()), join(" ", @sorted));
+        Test::like($r->{"1.3.6.1.2.1.1.3.0"}, "seconds?$");
+        Test::ok(!defined($s->get_table(-baseoid => "1.3.6.1.2.1.99")));
+        Test::is($s->error(), "there is nothing below 1.3.6.1.2.1.99");
+        $r = $s->get_entries(-columns => ["1.3.6.1.2.1.1.9.1.2", "1.3.6.1.2.1.1.9.1.4"], -startindex => 3, -endindex => "5");
+        Test::is(join(" ", map { substr($_, 18); } $s->var_bind_names()), "2.3 2.4 2.5 4.3 4.4 4.5", "entries");
+        $r = $s->get_request(-varbindlist => ["1.3.6.1.2.1.1.77.0"]);
+        if ($v eq "1") { Test::is($s->error() . $s->error_status() . $s->error_index(), "the device says noSuchName(2) for value 121"); }
+        else { Test::is($r->{"1.3.6.1.2.1.1.77.0"}, "noSuchObject"); $s->translate(0); $r = $s->get_request(-varbindlist => ["1.3.6.1.2.1.1.77.0"]); Test::is($r->{"1.3.6.1.2.1.1.77.0"} . $s->var_bind_types()->{"1.3.6.1.2.1.1.77.0"}, "128"); $s->translate([-all => 1]); }
+        $r = $s->get_table(-baseoid => "1.3.6.1.4.1.8072.9999");
+        Test::is(join("|", values(%{$r})), "0x00ff0a|-5|1.2.840.4294967295|4294967295|4000000000|1 day, 00:00:01.00", "types");
+        $r = $s->get_table(-baseoid => "1.3.6.1.4.1.8072.9998");
+        Test::is(join("|", values(%{$r})), "10.1.2.3" . ($v eq "1" ? "" : "|18446744073709551615"));
+        if ($v ne "1") {
+            $r = $s->get_bulk_request(-varbindlist => ["1.3.6.1.2.1.1.1", "1.3.6.1.2.1.1.9.1.2"], -nonrepeaters => 1, -maxrepetitions => 3);
+            Test::is(scalar(keys(%{$r})), 4, "getbulk");
+            my int $n = scalar(keys(%{$s->get_table(-baseoid => "1.3.6.1.2.1.1", -maxrepetitions => 1)}));
+            Test::is(scalar(keys(%{$s->get_table(-baseoid => "1.3.6.1.2.1.1", -maxrepetitions => 60)})), $n, "bulk or not: the same");
+        }
+        $s->close();
+        Test::throws(func () { $s->get_table(-baseoid => "1.3"); }, "the session is closed");
+    }
+}
+
+func writing() void {
+    foreach my $v (1, "2c") {
+        my $s = open_session(-version => $v, -community => "writer");
+        my str $o = "1.3.6.1.2.1.1.6.0";
+        my str $long = "z" x 200;
+        foreach my str $t ("Raum 5", "", "M\x{FC}nchen", $long) {
+            my $r = $s->set_request(-varbindlist => [$o, OCTET_STRING(), $t]);
+            Test::is($s->error(), "");
+            $s->translate([-octetstring => 0]);
+            my str $got = $s->get_request(-varbindlist => [$o])->{$o};
+            utf8::decode($got);
+            Test::is($got, $t, "set");
+        }
+        Test::ok(!defined($s->set_request(-varbindlist => [$o, INTEGER(), 5])));
+        Test::is($s->error(), "the device says " . ($v eq "1" ? "badValue(3)" : "wrongType(7)") . " for value 1");
+        $s->close();
+        $s = open_session(-version => $v, -community => "secret");
+        Test::ok(!defined($s->set_request(-varbindlist => [$o, OCTET_STRING(), "x"])));
+        Test::is($s->error(), "the device says " . ($v eq "1" ? "noSuchName(2)" : "noAccess(6)") . " for value 1");
+    }
+}
+
+func security() void {
+    my str $o = "1.3.6.1.2.1.1.5.0";
+    my str $engine = "";
+    foreach my str $a ("md5", "sha", "sha224", "sha256", "sha384", "sha512") {
+        foreach my str $p ("", "des", "aes", "aes192", "aes256") {
+            my str $u = $a . ($p eq "" ? "" : "_" . $p);
+            my hash %o = (-version => 3, -username => $u, -authprotocol => $a, -authpassword => "password-1");
+            if ($p ne "") { $o{"-privprotocol"} = $p; $o{"-privpassword"} = "password-2"; }
+            my $s = open_session(%o);
+            my $r = defined($s) ? $s->get_request(-varbindlist => [$o]) : undef;
+            Test::is(defined($r) ? $r->{$o} : $s->error(), "box", $u);
+            if ($p eq "des") { Test::ok(scalar(keys(%{$s->get_table(-baseoid => "1.3.6.1.2.1.1")})) > 25); }
+            if (defined($s)) { $engine = $s->{"usm"}->engine(); }
+        }
+    }
+    my $s = open_session(-version => 3, -username => "sha", -authprotocol => "sha", -authpassword => "password-X");
+    Test::ok(!defined($s->get_request(-varbindlist => [$o])));
+    Test::like($s->error(), "^usmStatsWrongDigests: wrong -authpassword");
+    $s = open_session(-version => 3, -username => "nobody");
+    Test::ok(!defined($s->get_request(-varbindlist => [$o])));
+    Test::like($s->error(), "no user 'nobody'");
+    $s = open_session(-version => 3, -username => "sha_aes", -authprotocol => "sha", -authpassword => "password-1");
+    Test::ok(!defined($s->get_request(-varbindlist => [$o])));
+    Test::like($s->error(), "authorizationError|UnsupportedSecLevels", "encryption is demanded");
+    $s = open_session(-version => 3, -username => "sha_des", -authprotocol => "sha", -authpassword => "password-1", -privpassword => "password-X");
+    Test::ok(!defined($s->get_request(-varbindlist => [$o])));
+    Test::like($s->error(), "usmStatsDecryptionErrors|no answer", "wrong password for the encryption");
+    my array @k = core::unpack("H*", Net::SNMP::Crypt::localize("sha", "password-1", $engine));
+    my array @l = core::unpack("H*", Net::SNMP::Crypt::localize("sha", "password-2", $engine));
+    $s = open_session(-version => 3, -username => "sha_aes", -authprotocol => "sha", -authkey => $k[0], -privprotocol => "aes", -privkey => "0x" . $l[0]);
+    Test::is($s->get_request(-varbindlist => [$o])->{$o}, "box", "with keys");
+    # the clock runs away: the device says so, and it goes on with the right one
+    $s->{"usm"}->{"time"} += 1000;
+    $s->{"usm"}->{"synced"} = 0;
+    Test::is($s->get_request(-varbindlist => [$o])->{$o}, "box", "another clock");
+    Test::ok(!defined($s->get_request(-varbindlist => [$o], -contextname => "nowhere")), "a context the device does not have");
+}
+
+func notices(int $tport) void {
+    my str $ref = "1.3.6.1.6.3.1.1.4.1.0";
+    my $s = Net::SNMP->session(-hostname => "127.0.0.1", -port => $tport, -version => 1);
+    Test::is($s->trap(-enterprise => "1.3.6.1.4.1.5", -agentaddr => "10.9.8.7", -specifictrap => 42, -varbindlist => ["1.3.6.1.4.1.5.1", OCTET_STRING(), "first"]), 1, "trap");
+    $s = Net::SNMP->session(-hostname => "127.0.0.1", -port => $tport, -version => 2);
+    my array @b = ("1.3.6.1.2.1.1.3.0", TIMETICKS(), 100, $ref, OBJECT_IDENTIFIER(), "1.3.6.1.4.1.5.0.1");
+    Test::is($s->snmpv2_trap(-varbindlist => [@b, "1.3.6.1.4.1.5.2", GAUGE32(), 77]), 1);
+    my $r = $s->inform_request(-varbindlist => [@b, "1.3.6.1.4.1.5.3", COUNTER64(), "18446744073709551615"]);
+    Test::is($s->error(), "", "inform");
+    $s = Net::SNMP->session(-hostname => "127.0.0.1", -port => $tport, -version => 3, -username => "tell", -authprotocol => "sha256", -authpassword => "password-1", -privprotocol => "aes", -privpassword => "password-2");
+    $r = $s->inform_request(-varbindlist => [@b, "1.3.6.1.4.1.5.4", IPADDRESS(), "1.2.3.4"]);
+    Test::is($s->error(), "", "inform, version 3");
+    my str $log = "";
+    for (my int $i = 0; $i < 100 && $log !~ /1\.2\.3\.4/; $i++) { core::usleep(50000); $log = core::slurp($dir . "/trapd.log"); }
+    Test::like($log, "10\\.9\\.8\\.7");
+    Test::like($log, "42.*[\\s\\S]*first");
+    Test::like($log, "5\\.2 = Gauge32: 77");
+    Test::like($log, "5\\.3 = Counter64: 18446744073709551615");
+    Test::like($log, "5\\.4 = IpAddress: 1\\.2\\.3\\.4");
+}
+
+func main() int {
+    my str $snmpd = TestServer::program("snmpd");
+    if ($snmpd eq "") { return Test::skip_all("no snmpd"); }
+    $dir = TestServer::dir();
+    $port = TestServer::free_port();
+    my hash %env = ("SNMPCONFPATH" => $dir, "SNMP_PERSISTENT_DIR" => $dir . "/var", "MIBS" => "", "MIBDIRS" => $dir);
+    my str $c = "agentaddress udp:127.0.0.1:" . $port . "\nrocommunity secret 127.0.0.1\nrwcommunity writer 127.0.0.1\nsysName box\nsysContact me \"x\"\ncreateUser none\nrouser none noauth\npass .1.3.6.1.4.1.8072.9998 /bin/sh " . $dir . "/pass.sh\n";
+    core::spew($dir . "/pass.sh", "O=.1.3.6.1.4.1.8072.9998\ncase $1$2 in\n-n$O|-g$O.1.0) echo $O.1.0; echo ipaddress; echo 10.1.2.3;;\n-n$O.1.0|-g$O.2.0) echo $O.2.0; echo counter64; echo 18446744073709551615;;\nesac\n");
+    foreach my str $a ("MD5", "SHA", "SHA-224", "SHA-256", "SHA-384", "SHA-512") {
+        my str $n = lc($a);
+        $n =~ s/-//;
+        $c .= "createUser " . $n . " " . $a . " password-1\nrouser " . $n . " auth\n";
+        foreach my str $p ("DES", "AES", "AES-192", "AES-256") {
+            my str $m = $n . "_" . lc($p);
+            $m =~ s/-//;
+            $c .= "createUser " . $m . " " . $a . " password-1 " . $p . " password-2\nrouser " . $m . " priv\n";
+        }
+    }
+    my int $i = 0;
+    foreach my str $v ("octet_str 0x00ff0a", "integer -5", "object_id 1.2.840.4294967295", "counter 4294967295", "uinteger 4000000000", "timeticks 8640100") { $i++; $c .= "override .1.3.6.1.4.1.8072.9999." . $i . ".0 " . $v . "\n"; }
+    core::spew($dir . "/snmpd.conf", $c);
+    my int $pid = TestServer::start([$snmpd, "-f", "-Lf", $dir . "/snmpd.log", "-C", "-c", $dir . "/snmpd.conf", "-I", "-smux"], $dir . "/out", \%env);
+    my int $up = 0;
+    for (my int $k = 0; $k < 60 && !$up && !defined(core::waitpid($pid, 1)); $k++) {
+        my $s = Net::SNMP->session(-hostname => "127.0.0.1", -port => $port, -community => "secret", -timeout => 1, -retries => 0);
+        $up = defined($s->get_request(-varbindlist => ["1.3.6.1.2.1.1.5.0"])) ? 1 : 0;
+    }
+    if (!$up) { Test::diag(core::slurp($dir . "/out")); return Test::skip_all("snmpd does not start"); }
+    my int $tpid = 0;
+    try {
+        requests();
+        writing();
+        security();
+        my str $trapd = TestServer::program("snmptrapd");
+        if ($trapd eq "") { Test::skip("no snmptrapd", "traps"); }
+        else {
+            my int $tport = TestServer::free_port();
+            core::spew($dir . "/snmptrapd.conf", "disableAuthorization yes\ncreateUser tell SHA-256 password-1 AES password-2\n");
+            $tpid = TestServer::start([$trapd, "-f", "-n", "-On", "-Lf", $dir . "/trapd.log", "-C", "-c", $dir . "/snmptrapd.conf", "udp:127.0.0.1:" . $tport], $dir . "/out2", \%env);
+            for (my int $k = 0; $k < 100 && index(core::is_file($dir . "/trapd.log") ? core::slurp($dir . "/trapd.log") : "", "NET-SNMP") < 0; $k++) { core::usleep(50000); }
+            notices($tport);
+        }
+    } catch ($e) { Test::fail("stopped by: " . $e); }
+    if ($tpid) { TestServer::stop($tpid); }
+    TestServer::stop($pid);
+    return Test::done_testing();
+}
